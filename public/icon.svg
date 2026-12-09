@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#090D16"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" stroke="#1F2937" stroke-width="8"/>
+  <path d="M116 346L194 268L252 310L348 184L396 218" stroke="#10B981" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M332 184H396V248" stroke="#6366F1" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="194" cy="268" r="18" fill="#6366F1"/>
+  <circle cx="252" cy="310" r="18" fill="#10B981"/>
+  <text x="116" y="162" fill="#F8FAFC" font-family="system-ui, sans-serif" font-weight="800" font-size="68" letter-spacing="-2">BQ</text>
+</svg>

@@ -1,0 +1,31 @@
+{
+  "id": "/",
+  "name": "BharatQuant AI — Indian Stock Market Intelligence",
+  "short_name": "BharatQuant",
+  "description": "Free Indian Stock Market (NSE/BSE) AI Intelligence Engine, Multi-Pillar Confluence Analyzer & Paper Trading Simulator.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#090D16",
+  "theme_color": "#090D16",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

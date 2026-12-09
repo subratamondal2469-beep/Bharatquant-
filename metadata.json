@@ -1,0 +1,6 @@
+{
+  "name": "BharatQuant AI",
+  "description": "100% Free Indian Stock Market (NSE/BSE) AI Intelligence Engine, Multi-Pillar Confluence Analyzer, Grounded AI Guru Copilot & Virtual Paper Trading Simulator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
