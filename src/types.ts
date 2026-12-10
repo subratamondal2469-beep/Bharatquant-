@@ -119,6 +119,7 @@ export interface TradeSetup {
   suggestedQty: number;
   totalCapitalRequired: number;
   maxRiskRupees: number;
+  sizingWarning?: string;
 }
 
 export interface LiveGroundedStockOverlay {
@@ -135,6 +136,7 @@ export interface LiveGroundedStockOverlay {
   isLiveGrounded?: boolean;
   isGrounded?: boolean;
   cached?: boolean;
+  modelUsed?: string;
 }
 
 export interface ConfluenceAnalysis {
@@ -193,6 +195,7 @@ export interface FiiDiiSnapshot {
   isLiveGrounded: boolean;
   isGrounded?: boolean;
   cached?: boolean;
+  modelUsed?: string;
 }
 
 export interface MarketBriefSnapshot {
@@ -206,6 +209,7 @@ export interface MarketBriefSnapshot {
   isLiveGrounded: boolean;
   isGrounded?: boolean;
   cached?: boolean;
+  modelUsed?: string;
 }
 
 export interface UserProfile {
