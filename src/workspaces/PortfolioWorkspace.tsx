@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Bell,
   Briefcase,
   Calculator,
   Plus,
+  RefreshCw,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -41,22 +43,43 @@ export const PortfolioWorkspace: React.FC = () => {
 
   const [subTab, setSubTab] = useState<PortfolioSubTab>('paper');
   const [cashEditOpen, setCashEditOpen] = useState(false);
-  const [customCashInput, setCustomCashInput] = useState(startingCash);
+  const [customCashInput, setCustomCashInput] = useState(String(startingCash));
+  const [confirmCashReset, setConfirmCashReset] = useState(false);
+  const [cashError, setCashError] = useState<string | null>(null);
   const [closingId, setClosingId] = useState<string | null>(null);
   const [closeNote, setCloseNote] = useState('');
 
-  // Indian Position Size & Statutory Tax Calculator State
-  const [calcCapital, setCalcCapital] = useState(profile.capital);
-  const [calcRiskPct, setCalcRiskPct] = useState<number>(profile.riskPct);
-  const [calcEntry, setCalcEntry] = useState(1315);
-  const [calcSL, setCalcSL] = useState(1275);
-  const [calcTarget, setCalcTarget] = useState(1415);
+  // Indian Position Size & Statutory Tax Calculator State (string inputs prevent Android backspace lockout)
+  const [calcCapitalInput, setCalcCapitalInput] = useState(String(profile.capital));
+  const [calcRiskPctInput, setCalcRiskPctInput] = useState(String(profile.riskPct));
+  const [calcEntryInput, setCalcEntryInput] = useState('1315');
+  const [calcSLInput, setCalcSLInput] = useState('1275');
+  const [calcTargetInput, setCalcTargetInput] = useState('1415');
   const [calcType, setCalcType] = useState<'Delivery' | 'Intraday'>('Delivery');
 
-  // Inline Alert Creator State
+  // Inline Alert Creator State (initialized dynamically from live NSE stock price)
   const [alertSym, setAlertSym] = useState('SBIN');
   const [alertType, setAlertType] = useState<CustomAlert['type']>('PRICE_ABOVE');
-  const [alertThreshold, setAlertThreshold] = useState(865);
+  const [alertThresholdInput, setAlertThresholdInput] = useState(() => {
+    const base = stockMap['SBIN']?.price ?? stocks[0]?.price ?? 850;
+    return String(Number((base * 1.01).toFixed(1)));
+  });
+  const [alertError, setAlertError] = useState<string | null>(null);
+
+  // Sync calculator capital & risk when user updates their Trading Profile
+  useEffect(() => {
+    setCalcCapitalInput(String(profile.capital));
+    setCalcRiskPctInput(String(profile.riskPct));
+  }, [profile.capital, profile.riskPct]);
+
+  // Sync custom virtual cash input and clear confirmation whenever editor opens/closes
+  useEffect(() => {
+    if (cashEditOpen) {
+      setCustomCashInput(String(startingCash));
+    }
+    setConfirmCashReset(false);
+    setCashError(null);
+  }, [cashEditOpen, startingCash]);
 
   // Portfolio live valuation metrics
   const metrics = useMemo(() => {
@@ -72,34 +95,133 @@ export const PortfolioWorkspace: React.FC = () => {
     const realizedPnl = closedTrades.reduce((s, t) => s + t.netPnl, 0);
     const totalValue = paperCash + currentHoldingsValue;
     const wins = closedTrades.filter((t) => t.netPnl > 0).length;
-    const winRate = closedTrades.length > 0 ? (wins / closedTrades.length) * 100 : 0;
+    const winRate = closedTrades.length > 0 ? (wins / closedTrades.length) * 100 : null;
     return { invested, currentHoldingsValue, unrealizedPnl, unrealizedPct, realizedPnl, totalValue, winRate };
   }, [positions, closedTrades, paperCash, stockMap]);
 
-  // Calculator math
+  // Calculator math with strict validation (never clamps invalid SL to 0.05)
   const calcOut = useMemo(() => {
-    const riskPerShare = Math.max(0.05, calcEntry - calcSL);
-    const maxRiskRs = (calcCapital * calcRiskPct) / 100;
+    const rawCap = calcCapitalInput.trim() === '' ? NaN : Number(calcCapitalInput);
+    const rawRisk = calcRiskPctInput.trim() === '' ? NaN : Number(calcRiskPctInput);
+    const rawEntry = calcEntryInput.trim() === '' ? NaN : Number(calcEntryInput);
+    const rawSL = calcSLInput.trim() === '' ? NaN : Number(calcSLInput);
+    const rawTarget = calcTargetInput.trim() === '' ? NaN : Number(calcTargetInput);
+
+    const capital = Number.isFinite(rawCap) && rawCap > 0 ? rawCap : 0;
+    const riskPct = Number.isFinite(rawRisk) && rawRisk > 0 ? Math.min(100, rawRisk) : 0;
+    const entry = Number.isFinite(rawEntry) && rawEntry > 0 ? rawEntry : 0;
+    const sl = Number.isFinite(rawSL) && rawSL > 0 ? rawSL : 0;
+    const target = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : 0;
+
+    const maxRiskRs = (capital * riskPct) / 100;
+    const warnings: string[] = [];
+    let slBlocking = false;
+
+    if (entry <= 0) {
+      warnings.push('Entry Price must be greater than ₹0.');
+      slBlocking = true;
+    } else if (sl <= 0 || sl >= entry) {
+      warnings.push('Stop-Loss must be lower than Entry Price.');
+      slBlocking = true;
+    }
+
+    const targetInvalid = entry > 0 && (target <= 0 || target <= entry);
+    if (targetInvalid) {
+      warnings.push('Target Price must be higher than Entry Price.');
+    }
+
+    if (slBlocking || capital <= 0 || riskPct <= 0) {
+      const zeroCharges = calculateIndianTradeCharges({
+        qty: 0,
+        buyPrice: 0,
+        sellPrice: 0,
+        tradeType: calcType,
+      });
+      return {
+        qty: 0,
+        capitalRequired: 0,
+        maxRiskRs,
+        rr: 0,
+        charges: zeroCharges,
+        warnings,
+      };
+    }
+
+    const riskPerShare = entry - sl;
     const qtyByRisk = Math.floor(maxRiskRs / riskPerShare);
-    const qtyByCap = Math.floor(calcCapital / Math.max(1, calcEntry));
+    const qtyByCap = Math.floor(capital / entry);
     const qty = Math.max(0, Math.min(qtyByRisk, qtyByCap));
-    const capitalRequired = qty * calcEntry;
-    const rewardPerShare = Math.max(0, calcTarget - calcEntry);
-    const rr = riskPerShare > 0 ? rewardPerShare / riskPerShare : 0;
+    const capitalRequired = qty * entry;
+    const rewardPerShare = target > entry ? target - entry : 0;
+    const rr = riskPerShare > 0 && rewardPerShare > 0 ? rewardPerShare / riskPerShare : 0;
+
     const charges = calculateIndianTradeCharges({
       qty,
-      buyPrice: calcEntry,
-      sellPrice: calcTarget,
+      buyPrice: entry,
+      sellPrice: target > 0 ? target : entry,
       tradeType: calcType,
-      stopLossPrice: calcSL,
+      stopLossPrice: sl,
     });
-    return { qty, capitalRequired, maxRiskRs, rr, charges };
-  }, [calcCapital, calcRiskPct, calcEntry, calcSL, calcTarget, calcType]);
+
+    return { qty, capitalRequired, maxRiskRs, rr, charges, warnings };
+  }, [calcCapitalInput, calcRiskPctInput, calcEntryInput, calcSLInput, calcTargetInput, calcType]);
 
   const watchedStocks = useMemo(
     () => watchlist.map((sym) => stockMap[sym]).filter(Boolean),
     [watchlist, stockMap]
   );
+
+  const handleApplyCustomCash = () => {
+    const parsed = customCashInput.trim() === '' ? NaN : Number(customCashInput);
+    if (!Number.isFinite(parsed) || parsed < 5000 || parsed > 10000000) {
+      setCashError('Enter a starting virtual cash amount between ₹5,000 and ₹1,00,00,000.');
+      setConfirmCashReset(false);
+      return;
+    }
+    setCashError(null);
+    if (!confirmCashReset) {
+      setConfirmCashReset(true);
+      return;
+    }
+    setCustomVirtualCash(parsed);
+    setConfirmCashReset(false);
+    setCashEditOpen(false);
+  };
+
+  const handleAlertSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = alertThresholdInput.trim() === '' ? NaN : Number(alertThresholdInput);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setAlertError('Enter a valid positive threshold.');
+      return;
+    }
+    if (alertType === 'SCORE_ABOVE' && (parsed < 1 || parsed > 100)) {
+      setAlertError('AI Score threshold must be between 1 and 100.');
+      return;
+    }
+    setAlertError(null);
+    addAlert(alertSym, alertType, parsed);
+  };
+
+  const netProfit = calcOut.charges.netProfitAfterTax;
+  const netProfitCardTone =
+    netProfit > 0
+      ? {
+          box: 'bg-emerald-500/10 border-emerald-500/25',
+          label: 'text-emerald-700 dark:text-emerald-400',
+          value: 'text-emerald-600 dark:text-emerald-400',
+        }
+      : netProfit < 0
+        ? {
+            box: 'bg-red-500/10 border-red-500/25',
+            label: 'text-red-700 dark:text-red-400',
+            value: 'text-red-600 dark:text-red-400',
+          }
+        : {
+            box: 'bg-amber-500/10 border-amber-500/25',
+            label: 'text-amber-700 dark:text-amber-400',
+            value: 'text-amber-600 dark:text-amber-400',
+          };
 
   return (
     <div className="space-y-5">
@@ -207,45 +329,65 @@ export const PortfolioWorkspace: React.FC = () => {
             <div className="col-span-2 lg:col-span-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4">
               <div className="text-[11px] text-slate-500">Strategy Win Rate</div>
               <div className="font-mono-num text-lg sm:text-xl font-bold text-indigo-600 dark:text-indigo-400 mt-1">
-                {metrics.winRate.toFixed(0)}%
+                {metrics.winRate !== null ? `${metrics.winRate.toFixed(0)}%` : '—'}
               </div>
               <div className="text-[11px] text-slate-400 mt-1">{closedTrades.length} closed trades</div>
             </div>
           </div>
 
           {cashEditOpen && (
-            <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/8 p-4 flex flex-wrap items-end gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                  Set Fresh Virtual Starting Capital (₹)
-                </label>
-                <input
-                  type="number"
-                  min={5000}
-                  max={10000000}
-                  step={10000}
-                  value={customCashInput}
-                  onChange={(e) => setCustomCashInput(Number(e.target.value) || 100000)}
-                  className="h-9 px-3 rounded-lg font-mono-num text-xs bg-white dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
-                />
+            <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/8 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    Set Fresh Virtual Starting Capital (₹5,000 – ₹1,00,00,000)
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={5000}
+                    max={10000000}
+                    step={10000}
+                    value={customCashInput}
+                    onChange={(e) => {
+                      setCustomCashInput(e.target.value);
+                      setConfirmCashReset(false);
+                      setCashError(null);
+                    }}
+                    className="h-9 px-3 rounded-lg font-mono-num text-xs bg-white dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleApplyCustomCash}
+                  className={`h-9 px-4 rounded-lg text-white text-xs font-semibold transition-colors ${
+                    confirmCashReset
+                      ? 'bg-red-600 hover:bg-red-500'
+                      : 'bg-indigo-600 hover:bg-indigo-500'
+                  }`}
+                >
+                  {confirmCashReset ? 'Confirm Wipe & Reset Ledger' : 'Apply & Reset Ledger'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmCashReset(false);
+                    setCashEditOpen(false);
+                  }}
+                  className="h-9 px-3 rounded-lg text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                >
+                  Cancel
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setCustomVirtualCash(customCashInput);
-                  setCashEditOpen(false);
-                }}
-                className="h-9 px-4 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-500"
-              >
-                Apply &amp; Reset Ledger
-              </button>
-              <button
-                type="button"
-                onClick={() => setCashEditOpen(false)}
-                className="h-9 px-3 rounded-lg text-xs text-slate-500"
-              >
-                Cancel
-              </button>
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                Warning: Applying a fresh starting capital wipes all open paper positions and closed trade history.
+              </p>
+              {cashError && (
+                <div className="flex items-center gap-1.5 text-xs text-red-500">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{cashError}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -267,7 +409,7 @@ export const PortfolioWorkspace: React.FC = () => {
                 {positions.map((pos) => {
                   const ltp = stockMap[pos.symbol]?.price ?? pos.entryPrice;
                   const pnl = (ltp - pos.entryPrice) * pos.qty;
-                  const pnlPct = ((ltp - pos.entryPrice) / pos.entryPrice) * 100;
+                  const pnlPct = pos.entryPrice > 0 ? ((ltp - pos.entryPrice) / pos.entryPrice) * 100 : 0;
                   const isClosing = closingId === pos.id;
 
                   return (
@@ -398,7 +540,20 @@ export const PortfolioWorkspace: React.FC = () => {
       {subTab === 'calculator' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">Trade &amp; Risk Inputs</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">Trade &amp; Risk Inputs</h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setCalcCapitalInput(String(profile.capital));
+                  setCalcRiskPctInput(String(profile.riskPct));
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-800 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/8 transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Sync Profile
+              </button>
+            </div>
 
             <div className="grid grid-cols-2 gap-2">
               {(['Delivery', 'Intraday'] as const).map((t) => (
@@ -422,8 +577,11 @@ export const PortfolioWorkspace: React.FC = () => {
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Capital (₹)</label>
                 <input
                   type="number"
-                  value={calcCapital}
-                  onChange={(e) => setCalcCapital(Math.max(1000, Number(e.target.value) || 0))}
+                  inputMode="numeric"
+                  min={0}
+                  step={1000}
+                  value={calcCapitalInput}
+                  onChange={(e) => setCalcCapitalInput(e.target.value)}
                   className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
                 />
               </div>
@@ -431,11 +589,12 @@ export const PortfolioWorkspace: React.FC = () => {
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Max Risk (%)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.5"
-                  min={0.5}
-                  max={10}
-                  value={calcRiskPct}
-                  onChange={(e) => setCalcRiskPct(Math.max(0.25, Math.min(10, Number(e.target.value) || 1)))}
+                  min={0.1}
+                  max={100}
+                  value={calcRiskPctInput}
+                  onChange={(e) => setCalcRiskPctInput(e.target.value)}
                   className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
                 />
               </div>
@@ -443,9 +602,11 @@ export const PortfolioWorkspace: React.FC = () => {
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Entry Price (₹)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.5"
-                  value={calcEntry}
-                  onChange={(e) => setCalcEntry(Math.max(1, Number(e.target.value) || 1))}
+                  min={0}
+                  value={calcEntryInput}
+                  onChange={(e) => setCalcEntryInput(e.target.value)}
                   className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
                 />
               </div>
@@ -453,9 +614,11 @@ export const PortfolioWorkspace: React.FC = () => {
                 <label className="block text-[11px] font-semibold text-red-500 mb-1">Stop-Loss (₹)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.5"
-                  value={calcSL}
-                  onChange={(e) => setCalcSL(Math.max(0.5, Number(e.target.value) || 0.5))}
+                  min={0}
+                  value={calcSLInput}
+                  onChange={(e) => setCalcSLInput(e.target.value)}
                   className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-red-500/30 text-slate-900 dark:text-white"
                 />
               </div>
@@ -463,13 +626,29 @@ export const PortfolioWorkspace: React.FC = () => {
                 <label className="block text-[11px] font-semibold text-emerald-500 mb-1">Target Price (₹)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.5"
-                  value={calcTarget}
-                  onChange={(e) => setCalcTarget(Math.max(1, Number(e.target.value) || 1))}
+                  min={0}
+                  value={calcTargetInput}
+                  onChange={(e) => setCalcTargetInput(e.target.value)}
                   className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-emerald-500/30 text-slate-900 dark:text-white"
                 />
               </div>
             </div>
+
+            {calcOut.warnings.length > 0 && (
+              <div className="space-y-1.5">
+                {calcOut.warnings.map((w) => (
+                  <div
+                    key={w}
+                    className="flex items-center gap-2 p-2.5 rounded-lg bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 text-xs"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{w}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
@@ -498,7 +677,7 @@ export const PortfolioWorkspace: React.FC = () => {
               </div>
             </div>
 
-            {/* Statutory Tax Table */}
+            {/* 2026 Indian Statutory Tax Table */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {[
                 { label: `Discount Brokerage (${calcType === 'Delivery' ? '₹0 CNC' : '₹20/order or 0.03%'})`, val: calcOut.charges.brokerage },
@@ -507,9 +686,10 @@ export const PortfolioWorkspace: React.FC = () => {
                 { label: 'SEBI Turnover Fee (₹10 / Cr)', val: calcOut.charges.sebiCharges },
                 { label: `Stamp Duty (${calcType === 'Delivery' ? '0.015% Buy, rounded ₹' : '0.003% Buy, rounded ₹'})`, val: calcOut.charges.stampDuty },
                 { label: 'GST (18% on Brokerage + SEBI + NSE Fees)', val: calcOut.charges.gst },
-                ...(calcType === 'Delivery'
-                  ? [{ label: 'DP Charges (Sell-side CDSL/NSDL incl. GST)', val: calcOut.charges.dpCharges ?? 0 }]
-                  : []),
+                {
+                  label: 'DP Charges (CDSL/NSDL Sell incl. GST)',
+                  val: calcType === 'Delivery' ? (calcOut.charges.dpCharges ?? 0) : 0,
+                },
               ].map((row) => (
                 <div key={row.label} className="px-3.5 py-2.5 flex items-center justify-between">
                   <span className="text-slate-600 dark:text-slate-400">{row.label}</span>
@@ -523,17 +703,20 @@ export const PortfolioWorkspace: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono-num">
-              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
-                <div className="text-[11px] text-emerald-700 dark:text-emerald-400">Net Profit After All Taxes</div>
-                <div className="text-lg font-extrabold text-emerald-600 dark:text-emerald-400 mt-0.5">
-                  {formatINR(calcOut.charges.netProfitAfterTax)}
+              <div className={`p-3.5 rounded-xl border ${netProfitCardTone.box}`}>
+                <div className={`text-[11px] ${netProfitCardTone.label}`}>Net Profit After All Taxes</div>
+                <div className={`text-lg font-extrabold mt-0.5 ${netProfitCardTone.value}`}>
+                  {netProfit > 0 ? '+' : ''}
+                  {formatINR(netProfit)}
                 </div>
                 <div className="text-[10px] text-slate-500">Gross: {formatINR(calcOut.charges.grossProfit)}</div>
               </div>
               <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25">
                 <div className="text-[11px] text-red-700 dark:text-red-400">Max Loss at SL (incl. Charges)</div>
                 <div className="text-lg font-extrabold text-red-600 dark:text-red-400 mt-0.5">
-                  -{formatINR(calcOut.charges.maxLossWithCharges)}
+                  {calcOut.qty > 0 && calcOut.charges.maxLossWithCharges > 0
+                    ? `-${formatINR(calcOut.charges.maxLossWithCharges)}`
+                    : formatINR(0)}
                 </div>
                 <div className="text-[10px] text-slate-500">Target Max Risk Budget: {formatINR(calcOut.maxRiskRs, 0)}</div>
               </div>
@@ -612,70 +795,84 @@ export const PortfolioWorkspace: React.FC = () => {
       {subTab === 'alerts' && (
         <div className="space-y-4">
           <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              addAlert(alertSym, alertType, alertThreshold);
-            }}
-            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+            onSubmit={handleAlertSubmit}
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 space-y-3"
           >
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">NSE Stock</label>
-              <select
-                value={alertSym}
-                onChange={(e) => {
-                  const sym = e.target.value;
-                  setAlertSym(sym);
-                  const st = stockMap[sym];
-                  if (st && alertType !== 'SCORE_ABOVE') {
-                    setAlertThreshold(Number((st.price * 1.01).toFixed(1)));
-                  }
-                }}
-                className="w-full h-10 px-3 rounded-lg text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">NSE Stock</label>
+                <select
+                  value={alertSym}
+                  onChange={(e) => {
+                    const sym = e.target.value;
+                    setAlertSym(sym);
+                    setAlertError(null);
+                    const st = stockMap[sym];
+                    if (st && alertType !== 'SCORE_ABOVE') {
+                      const mult = alertType === 'PRICE_BELOW' ? 0.99 : 1.01;
+                      setAlertThresholdInput(String(Number((st.price * mult).toFixed(1))));
+                    }
+                  }}
+                  className="w-full h-10 px-3 rounded-lg text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+                >
+                  {stocks.map((s) => (
+                    <option key={s.seed.symbol} value={s.seed.symbol}>
+                      {s.seed.symbol} ({formatINR(s.price, 0)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">Rule Type</label>
+                <select
+                  value={alertType}
+                  onChange={(e) => {
+                    const next = e.target.value as CustomAlert['type'];
+                    setAlertType(next);
+                    setAlertError(null);
+                    const st = stockMap[alertSym];
+                    if (next === 'SCORE_ABOVE') setAlertThresholdInput('85');
+                    else if (st) setAlertThresholdInput(String(Number((st.price * (next === 'PRICE_BELOW' ? 0.99 : 1.01)).toFixed(1))));
+                  }}
+                  className="w-full h-10 px-3 rounded-lg text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+                >
+                  <option value="PRICE_ABOVE">Price Crosses Above (₹)</option>
+                  <option value="PRICE_BELOW">Price Drops Below (₹)</option>
+                  <option value="SCORE_ABOVE">AI Score &gt;= Threshold</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  {alertType === 'SCORE_ABOVE' ? 'AI Score (1–100)' : 'Target Price (₹)'}
+                </label>
+                <input
+                  type="number"
+                  inputMode={alertType === 'SCORE_ABOVE' ? 'numeric' : 'decimal'}
+                  min={alertType === 'SCORE_ABOVE' ? 1 : 0.05}
+                  max={alertType === 'SCORE_ABOVE' ? 100 : undefined}
+                  step={alertType === 'SCORE_ABOVE' ? 1 : 0.5}
+                  value={alertThresholdInput}
+                  onChange={(e) => {
+                    setAlertThresholdInput(e.target.value);
+                    setAlertError(null);
+                  }}
+                  className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+                />
+              </div>
+              <button
+                type="submit"
+                className="h-10 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
               >
-                {stocks.map((s) => (
-                  <option key={s.seed.symbol} value={s.seed.symbol}>
-                    {s.seed.symbol} ({formatINR(s.price, 0)})
-                  </option>
-                ))}
-              </select>
+                <Plus className="w-4 h-4" />
+                Add Alert Rule
+              </button>
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Rule Type</label>
-              <select
-                value={alertType}
-                onChange={(e) => {
-                  const next = e.target.value as CustomAlert['type'];
-                  setAlertType(next);
-                  const st = stockMap[alertSym];
-                  if (next === 'SCORE_ABOVE') setAlertThreshold(85);
-                  else if (st) setAlertThreshold(Number((st.price * (next === 'PRICE_BELOW' ? 0.99 : 1.01)).toFixed(1)));
-                }}
-                className="w-full h-10 px-3 rounded-lg text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
-              >
-                <option value="PRICE_ABOVE">Price Crosses Above (₹)</option>
-                <option value="PRICE_BELOW">Price Drops Below (₹)</option>
-                <option value="SCORE_ABOVE">AI Score &gt;= Threshold</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-                {alertType === 'SCORE_ABOVE' ? 'AI Score' : 'Target Price (₹)'}
-              </label>
-              <input
-                type="number"
-                step={alertType === 'SCORE_ABOVE' ? 1 : 0.5}
-                value={alertThreshold}
-                onChange={(e) => setAlertThreshold(Number(e.target.value) || 0)}
-                className="w-full h-10 px-3 rounded-lg font-mono-num text-sm bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
-              />
-            </div>
-            <button
-              type="submit"
-              className="h-10 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-            >
-              <Plus className="w-4 h-4" />
-              Add Alert Rule
-            </button>
+            {alertError && (
+              <div className="flex items-center gap-2 text-xs text-red-500">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{alertError}</span>
+              </div>
+            )}
           </form>
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] divide-y divide-slate-100 dark:divide-slate-800">
@@ -703,6 +900,7 @@ export const PortfolioWorkspace: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => deleteAlert(al.id)}
+                      aria-label={`Delete alert for ${al.symbol}`}
                       className="p-2 rounded-lg text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
                       <Trash2 className="w-4 h-4" />

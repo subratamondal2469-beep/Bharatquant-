@@ -24,7 +24,7 @@ const MAX_CACHE_ENTRIES = 200;
 
 const NSE_UNIVERSE_TICKERS = [
   'RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'INFY', 'SBIN', 'BHARTIARTL',
-  'ITC', 'LT', 'BAJFINANCE', 'TATAMOTORS', 'TATASTEEL', 'SUNPHARMA', 'MARUTI',
+  'ITC', 'LT', 'BAJFINANCE', 'TMPV', 'TATAMOTORS', 'TATASTEEL', 'SUNPHARMA', 'MARUTI',
   'M&M', 'HAL', 'BEL', 'IRCTC', 'ETERNAL', 'ZOMATO', 'TRENT', 'ADANIENT',
   'ADANIPORTS', 'NTPC', 'POWERGRID', 'COALINDIA', 'ASIANPAINT', 'TITAN',
   'WIPRO', 'AXISBANK', 'KOTAKBANK',
@@ -781,7 +781,7 @@ Strict Rules:
 1. Respond in ${language}. Keep formatting super scannable with short paragraphs and bullet points.
 2. NEVER guarantee profits or give SEBI-registered investment advice. Frame every setup as probability-based AI Confluence educational analysis with strict Stop-Loss discipline.
 3. Always use Indian Rupee formatting (₹1,00,000, ₹15,000, ₹ Cr).
-4. Whenever referencing stocks from the user's NSE Universe, mention their exact NSE ticker in ALL CAPS (e.g. RELIANCE, HDFCBANK, HAL, BEL, ICICIBANK, TATAMOTORS, SBIN, M&M, TRENT, ETERNAL, TCS, INFY, SUNPHARMA) so the UI renders interactive Mini Stock Setup Cards automatically.
+4. Whenever referencing stocks from the user's NSE Universe, mention their exact NSE ticker in ALL CAPS (e.g. RELIANCE, HDFCBANK, HAL, BEL, ICICIBANK, TMPV, SBIN, M&M, TRENT, ETERNAL, TCS, INFY, SUNPHARMA) so the UI renders interactive Mini Stock Setup Cards automatically.
 5. Current User Context:
    - Capital: ₹${safeCapital.toLocaleString('en-IN')} | Style: ${safeStyle} | Max Risk/Trade: ${safeRiskPct}%
    - Active Stock in Analyzer: ${activeStockSummary}

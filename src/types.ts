@@ -12,11 +12,11 @@ export type SectorName =
   | 'NIFTY IT'
   | 'NIFTY AUTO'
   | 'NIFTY PHARMA'
-  | 'NIFTY FMCG'
+  | 'FMCG & CONSUMER'
   | 'NIFTY ENERGY'
-  | 'NIFTY METAL'
+  | 'INFRA & METALS'
   | 'DEFENCE & PSU'
-  | 'NEW-AGE TECH';
+  | 'TELECOM & TECH';
 
 export type Verdict = 'STRONG BUY' | 'ACCUMULATE' | 'WAIT / NEUTRAL' | 'AVOID / SELL';
 

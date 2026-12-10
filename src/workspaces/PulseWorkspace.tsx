@@ -1,20 +1,23 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Globe,
   RefreshCw,
   Star,
   TrendingDown,
   TrendingUp,
+  WifiOff,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { NSE_SECTORS } from '../data/nseUniverse';
-import { formatCr, formatINR, formatSignedPct } from '../engine/quantMath';
+import { buildTradeSetup, formatCr, formatINR, formatSignedPct } from '../engine/quantMath';
 import {
   fetchLiveFiiDii,
   fetchLiveMarketBrief,
   formatMinutesAgo,
 } from '../services/geminiService';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   BuyerSellerMeter,
   CitationLinks,
@@ -24,7 +27,12 @@ import {
   SebiDisclaimer,
   getVerdictStyle,
 } from '../components/MarketWidgets';
-import { SectorName, TradingStyle } from '../types';
+import { ComputedStock, SectorName, TradingStyle } from '../types';
+
+function formatSignedCr(val: number): string {
+  if (!Number.isFinite(val) || Object.is(val, -0) || val === 0) return formatCr(0);
+  return val > 0 ? `+${formatCr(val)}` : formatCr(val);
+}
 
 export const PulseWorkspace: React.FC = () => {
   const {
@@ -42,40 +50,60 @@ export const PulseWorkspace: React.FC = () => {
     pushToast,
   } = useApp();
 
+  const isOnline = useOnlineStatus();
   const [styleFilter, setStyleFilter] = useState<'All' | TradingStyle>('All');
   const [loadingBrief, setLoadingBrief] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
+  const [hasSyncedBrief, setHasSyncedBrief] = useState(false);
   const [loadingFii, setLoadingFii] = useState(false);
   const [fiiError, setFiiError] = useState<string | null>(null);
+  const [hasSyncedFii, setHasSyncedFii] = useState(false);
 
-  // Market breadth & MMI derived mathematically from the 30-stock NSE universe + India VIX
+  // Market breadth & MMI derived mathematically from the NSE universe + India VIX
   const marketStats = useMemo(() => {
+    const total = Math.max(1, stocks.length);
     const advances = stocks.filter((s) => s.changePct >= 0).length;
     const declines = stocks.length - advances;
     const avgBuyerPct = Math.round(
-      stocks.reduce((sum, s) => sum + s.analysis.buyerPressurePct, 0) / Math.max(1, stocks.length)
+      stocks.reduce((sum, s) => sum + s.analysis.buyerPressurePct, 0) / total
     );
-    const avgScore = stocks.reduce((sum, s) => sum + s.analysis.score, 0) / Math.max(1, stocks.length);
+    const avgScore = stocks.reduce((sum, s) => sum + s.analysis.score, 0) / total;
     const vix = benchmarks.find((b) => b.id === 'indiavix')?.value ?? 13.4;
 
     // MMI combines breadth, average buyer momentum, and VIX inverse
-    const breadthScore = (advances / Math.max(1, stocks.length)) * 100;
+    const breadthScore = (advances / total) * 100;
     const vixFactor = Math.max(20, Math.min(85, 95 - vix * 2.4));
     const mmi = Number((breadthScore * 0.4 + avgBuyerPct * 0.35 + vixFactor * 0.25).toFixed(1));
 
-    // Educational PCR derived from breadth & momentum (0.75..1.45 range)
-    const pcr = Number((0.72 + (advances / Math.max(1, stocks.length)) * 0.65).toFixed(2));
-    const pcrMood = pcr >= 1.25 ? 'Overheated' : pcr >= 0.95 ? 'Bullish' : 'Neutral';
+    // Educational PCR derived from breadth & momentum
+    const pcr = Number((0.72 + (advances / total) * 0.65).toFixed(2));
+    const pcrMood: 'Overheated' | 'Bullish' | 'Neutral' | 'Cautious' =
+      pcr > 1.3
+        ? 'Overheated'
+        : pcr >= 0.95
+          ? 'Bullish'
+          : pcr >= 0.85
+            ? 'Neutral'
+            : 'Cautious';
 
     return { advances, declines, avgBuyerPct, avgScore, mmi, pcr, pcrMood };
   }, [stocks, benchmarks]);
 
-  // Top 6 High-Confluence Picks filtered by style
-  const topPicks = useMemo(() => {
+  // Top 6 High-Confluence Picks filtered cleanly by style without silently hiding filter results
+  const { matchedPicks, fallbackPicks } = useMemo(() => {
     const sorted = [...stocks].sort((a, b) => b.analysis.score - a.analysis.score);
-    if (styleFilter === 'All') return sorted.slice(0, 6);
+    if (styleFilter === 'All') {
+      return { matchedPicks: sorted.slice(0, 6), fallbackPicks: [] as ComputedStock[] };
+    }
     const matched = sorted.filter((s) => s.analysis.bestStyle === styleFilter);
-    return (matched.length >= 3 ? matched : sorted).slice(0, 6);
+    if (matched.length >= 3) {
+      return { matchedPicks: matched.slice(0, 6), fallbackPicks: [] as ComputedStock[] };
+    }
+    const matchedSet = new Set(matched.map((s) => s.seed.symbol));
+    const extras = sorted
+      .filter((s) => !matchedSet.has(s.seed.symbol))
+      .slice(0, Math.max(0, 6 - matched.length));
+    return { matchedPicks: matched, fallbackPicks: extras };
   }, [stocks, styleFilter]);
 
   // Sector heatmap aggregation across all 9 NSE sectors
@@ -98,16 +126,42 @@ export const PulseWorkspace: React.FC = () => {
   }, [stocks]);
 
   const handleFetchBrief = async (force = false) => {
+    if (!isOnline) {
+      setBriefError('You are offline. Reconnect to sync today’s live Dalal Street brief.');
+      return;
+    }
     setLoadingBrief(true);
     setBriefError(null);
     try {
-      const { data, fromCache } = await fetchLiveMarketBrief(profile.language, force);
+      const { data, fromCache, isStale } = await fetchLiveMarketBrief(profile.language, force);
       setMarketBrief(data);
-      pushToast(
-        fromCache ? 'Loaded Cached Market Brief' : 'Live Dalal Street Brief Synced',
-        fromCache ? 'Served from 5-min cache shield to conserve quota.' : 'Grounded via Gemini Google Search.',
-        'indigo'
-      );
+      setHasSyncedBrief(true);
+      const trulyGrounded = data.isLiveGrounded === true && data.sources.length > 0;
+      if (fromCache && isStale) {
+        pushToast(
+          'Stale Cached Market Brief',
+          'Showing last saved snapshot while live search is temporarily unavailable.',
+          'amber'
+        );
+      } else if (fromCache) {
+        pushToast(
+          'Loaded Cached Market Brief',
+          'Served from cache shield to conserve free-tier quota.',
+          'indigo'
+        );
+      } else if (trulyGrounded) {
+        pushToast(
+          'Live Dalal Street Brief Synced',
+          'Grounded via Gemini Google Search.',
+          'indigo'
+        );
+      } else {
+        pushToast(
+          'AI Market Brief Updated',
+          'AI Context (Non-Grounded Fallback) — live search citations unavailable.',
+          'amber'
+        );
+      }
     } catch (err) {
       setBriefError(err instanceof Error ? err.message : 'Unable to fetch live brief.');
     } finally {
@@ -116,16 +170,42 @@ export const PulseWorkspace: React.FC = () => {
   };
 
   const handleFetchFiiDii = async (force = false) => {
+    if (!isOnline) {
+      setFiiError('You are offline. Reconnect to sync live NSE FII/DII data.');
+      return;
+    }
     setLoadingFii(true);
     setFiiError(null);
     try {
-      const { data, fromCache } = await fetchLiveFiiDii(force);
+      const { data, fromCache, isStale } = await fetchLiveFiiDii(force);
       setFiiDii(data);
-      pushToast(
-        fromCache ? 'Loaded Cached FII/DII Flow' : 'Live FII/DII Data Synced',
-        `FII ${formatCr(data.fiiNetCr)} · DII ${formatCr(data.diiNetCr)}`,
-        'emerald'
-      );
+      setHasSyncedFii(true);
+      const trulyGrounded = data.isLiveGrounded === true && data.sources.length > 0;
+      if (fromCache && isStale) {
+        pushToast(
+          'Stale Cached FII/DII Flow',
+          `Last saved snapshot · FII ${formatSignedCr(data.fiiNetCr)} · DII ${formatSignedCr(data.diiNetCr)}`,
+          'amber'
+        );
+      } else if (fromCache) {
+        pushToast(
+          'Loaded Cached FII/DII Flow',
+          `FII ${formatSignedCr(data.fiiNetCr)} · DII ${formatSignedCr(data.diiNetCr)}`,
+          'indigo'
+        );
+      } else if (trulyGrounded) {
+        pushToast(
+          'Live FII/DII Data Synced',
+          `Grounded via Gemini Google Search · FII ${formatSignedCr(data.fiiNetCr)} · DII ${formatSignedCr(data.diiNetCr)}`,
+          'emerald'
+        );
+      } else {
+        pushToast(
+          'AI Context FII/DII Updated',
+          `AI Context (Non-Grounded Fallback) · FII ${formatSignedCr(data.fiiNetCr)} · DII ${formatSignedCr(data.diiNetCr)}`,
+          'amber'
+        );
+      }
     } catch (err) {
       setFiiError(err instanceof Error ? err.message : 'Unable to sync FII/DII data.');
     } finally {
@@ -134,6 +214,113 @@ export const PulseWorkspace: React.FC = () => {
   };
 
   const netInstitutional = fiiDii.fiiNetCr + fiiDii.diiNetCr;
+  const fiiTrulyGrounded = fiiDii.isLiveGrounded === true && fiiDii.sources.length > 0;
+  const fiiIsFallback = !fiiTrulyGrounded && (hasSyncedFii || fiiDii.isLiveGrounded === true);
+  const fiiSyncedState = hasSyncedFii || fiiTrulyGrounded;
+
+  const briefTrulyGrounded = marketBrief.isLiveGrounded === true && marketBrief.sources.length > 0;
+  const briefIsFallback = !briefTrulyGrounded && (hasSyncedBrief || marketBrief.isLiveGrounded === true);
+  const briefSyncedState = hasSyncedBrief || briefTrulyGrounded;
+
+  const renderStockCard = (s: ComputedStock) => {
+    const isWatched = watchlist.includes(s.seed.symbol);
+    const vStyle = getVerdictStyle(s.analysis.verdict);
+    const spark = s.candles1D.slice(-18).map((c) => c.close);
+    const cardSetup =
+      styleFilter === 'All'
+        ? s.analysis.setup
+        : buildTradeSetup(
+            s.price,
+            s.indicators,
+            s.analysis.score,
+            s.analysis.verdict,
+            profile,
+            styleFilter
+          );
+
+    return (
+      <div
+        key={s.seed.symbol}
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 flex flex-col justify-between hover:border-indigo-500/40 transition-colors"
+      >
+        <div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-base text-slate-900 dark:text-white">{s.seed.symbol}</h3>
+                <span className={`text-[11px] font-bold ${vStyle.text}`}>{s.analysis.verdict}</span>
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                {s.seed.sector} · Del {s.seed.fundamentals.deliveryPct.toFixed(0)}% · {cardSetup.style}
+              </div>
+            </div>
+            <ScoreRing score={s.analysis.score} size={50} strokeWidth={4} />
+          </div>
+
+          {/* Price + Sparkline */}
+          <div className="flex items-center justify-between gap-2 mt-3 pb-3 border-b border-slate-100 dark:border-slate-800/80">
+            <div className="font-mono-num">
+              <div className="text-lg font-bold text-slate-900 dark:text-white">{formatINR(s.price)}</div>
+              <div
+                className={`text-xs font-semibold flex items-center gap-1 ${
+                  s.changePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {s.changePct >= 0 ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
+                {formatSignedPct(s.changePct)}
+              </div>
+            </div>
+            <MiniSparkline values={spark} positive={s.changePct >= 0} width={96} height={32} />
+          </div>
+
+          {/* Quick Setup Strip (dynamic per active styleFilter) */}
+          <div className="grid grid-cols-4 gap-1.5 py-3 text-center font-mono-num">
+            <div>
+              <div className="text-[10px] text-slate-400">Entry</div>
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">{formatINR(s.price, 0)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-red-400">SL</div>
+              <div className="text-xs font-semibold text-red-500">{formatINR(cardSetup.stopLoss, 0)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-emerald-400">Target</div>
+              <div className="text-xs font-semibold text-emerald-500">{formatINR(cardSetup.target1, 0)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-indigo-400">R:R</div>
+              <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                1:{cardSetup.riskReward.toFixed(1)}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => openAnalyzer(s.seed.symbol)}
+            className="flex-1 h-9 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 dark:hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            Deep Analyze
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleWatchlist(s.seed.symbol)}
+            className={`h-9 px-3 rounded-lg border text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
+              isWatched
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Star className={`w-3.5 h-3.5 ${isWatched ? 'fill-amber-400 text-amber-400' : ''}`} />
+            {isWatched ? 'Saved' : 'Watch'}
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -148,7 +335,7 @@ export const PulseWorkspace: React.FC = () => {
           </p>
         </div>
         <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-          30 NSE Leaders · Profile: <strong className="text-slate-800 dark:text-slate-200">{profile.style}</strong> ({profile.riskPct}% risk)
+          {stocks.length} NSE Leaders · Profile: <strong className="text-slate-800 dark:text-slate-200">{profile.style}</strong> ({profile.riskPct}% risk)
         </div>
       </div>
 
@@ -178,7 +365,7 @@ export const PulseWorkspace: React.FC = () => {
               <div className="flex items-center justify-between">
                 <span className="text-slate-500 dark:text-slate-400">High-Delivery Leaders (&gt;58%)</span>
                 <span className="font-mono-num font-semibold text-slate-900 dark:text-white">
-                  {stocks.filter((s) => s.seed.fundamentals.deliveryPct >= 58).length} / 30
+                  {stocks.filter((s) => s.seed.fundamentals.deliveryPct >= 58).length} / {stocks.length}
                 </span>
               </div>
               <div className="flex items-center justify-between">
@@ -199,17 +386,34 @@ export const PulseWorkspace: React.FC = () => {
         {/* Card 3: FII vs DII Net Activity */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between gap-2 mb-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
               <h2 className="text-xs font-bold text-slate-700 dark:text-slate-200">FII vs. DII Net Cash</h2>
-              <button
-                type="button"
-                disabled={loadingFii}
-                onClick={() => handleFetchFiiDii(fiiDii.isLiveGrounded)}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50 whitespace-nowrap"
-              >
-                <RefreshCw className={`w-3 h-3 ${loadingFii ? 'animate-spin' : ''}`} />
-                {loadingFii ? 'Syncing…' : 'Sync Live via AI Search'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingFii || !isOnline}
+                  title={!isOnline ? 'Reconnect to sync live FII/DII flows' : undefined}
+                  onClick={() => handleFetchFiiDii(false)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {!isOnline ? (
+                    <WifiOff className="w-3 h-3" />
+                  ) : (
+                    <RefreshCw className={`w-3 h-3 ${loadingFii ? 'animate-spin' : ''}`} />
+                  )}
+                  {!isOnline ? 'Offline' : loadingFii ? 'Syncing…' : 'Sync Live'}
+                </button>
+                {fiiSyncedState && isOnline && (
+                  <button
+                    type="button"
+                    disabled={loadingFii}
+                    onClick={() => handleFetchFiiDii(true)}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-50"
+                  >
+                    Refresh
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-2 mb-2.5">
@@ -220,7 +424,7 @@ export const PulseWorkspace: React.FC = () => {
                     fiiDii.fiiNetCr >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
                   }`}
                 >
-                  {formatCr(fiiDii.fiiNetCr)}
+                  {formatSignedCr(fiiDii.fiiNetCr)}
                 </div>
               </div>
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#090D16] border border-slate-200/70 dark:border-slate-800/80">
@@ -230,7 +434,7 @@ export const PulseWorkspace: React.FC = () => {
                     fiiDii.diiNetCr >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
                   }`}
                 >
-                  {formatCr(fiiDii.diiNetCr)}
+                  {formatSignedCr(fiiDii.diiNetCr)}
                 </div>
               </div>
             </div>
@@ -238,8 +442,7 @@ export const PulseWorkspace: React.FC = () => {
             <div className="text-[11px] font-medium text-slate-600 dark:text-slate-300 leading-snug">
               Net Flow:{' '}
               <span className={`font-mono-num font-bold ${netInstitutional >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
-                {netInstitutional >= 0 ? '+' : ''}
-                {formatCr(netInstitutional)}
+                {formatSignedCr(netInstitutional)}
               </span>{' '}
               — {fiiDii.interpretation.slice(0, 115)}
               {fiiDii.interpretation.length > 115 ? '…' : ''}
@@ -248,7 +451,13 @@ export const PulseWorkspace: React.FC = () => {
           </div>
 
           <div className="text-[10px] text-slate-400 mt-2 flex items-center justify-between">
-            <span className="truncate">{fiiDii.isLiveGrounded ? `Live Grounded · ${formatMinutesAgo(fiiDii.updatedAt)}` : fiiDii.dateLabel}</span>
+            <span className={`truncate ${fiiIsFallback ? 'text-amber-500' : ''}`}>
+              {fiiTrulyGrounded
+                ? `Live Grounded · ${formatMinutesAgo(fiiDii.updatedAt)}`
+                : fiiIsFallback
+                  ? `AI Context (Non-Grounded Fallback) · ${formatMinutesAgo(fiiDii.updatedAt)}`
+                  : fiiDii.dateLabel}
+            </span>
           </div>
           <CitationLinks sources={fiiDii.sources} label="FII/DII Sources" />
         </div>
@@ -263,8 +472,10 @@ export const PulseWorkspace: React.FC = () => {
                   marketStats.pcrMood === 'Bullish'
                     ? 'text-emerald-500'
                     : marketStats.pcrMood === 'Overheated'
-                    ? 'text-amber-500'
-                    : 'text-slate-400'
+                      ? 'text-amber-500'
+                      : marketStats.pcrMood === 'Cautious'
+                        ? 'text-red-500'
+                        : 'text-slate-400'
                 }`}
               >
                 {marketStats.pcrMood}
@@ -301,7 +512,7 @@ export const PulseWorkspace: React.FC = () => {
           </div>
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-3">
-            PCR 0.95–1.25 reflects healthy put-writer support; &gt;1.30 warns of short-term overheating.
+            &lt;0.85 Cautious · 0.85–0.94 Neutral · 0.95–1.30 Bullish · &gt;1.30 Overheated.
           </p>
         </div>
       </section>
@@ -314,7 +525,8 @@ export const PulseWorkspace: React.FC = () => {
               Best Setups For Your Profile
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Top 6 NSE stocks ranked by mathematical 3-Pillar AI Confluence Score (Technical + Indian Fundamentals + Flow).
+              Top NSE stocks ranked by mathematical 3-Pillar AI Confluence Score
+              {styleFilter !== 'All' ? ` · Recalculated with ${styleFilter} Entry/SL/Target levels` : ''}.
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar max-w-full">
@@ -335,96 +547,24 @@ export const PulseWorkspace: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-          {topPicks.map((s) => {
-            const isWatched = watchlist.includes(s.seed.symbol);
-            const vStyle = getVerdictStyle(s.analysis.verdict);
-            const spark = s.candles1D.slice(-18).map((c) => c.close);
+        {matchedPicks.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+            {matchedPicks.map(renderStockCard)}
+          </div>
+        )}
 
-            return (
-              <div
-                key={s.seed.symbol}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 flex flex-col justify-between hover:border-indigo-500/40 transition-colors"
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <h3 className="font-bold text-base text-slate-900 dark:text-white">{s.seed.symbol}</h3>
-                        <span className={`text-[11px] font-bold ${vStyle.text}`}>{s.analysis.verdict}</span>
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                        {s.seed.sector} · Del {s.seed.fundamentals.deliveryPct.toFixed(0)}%
-                      </div>
-                    </div>
-                    <ScoreRing score={s.analysis.score} size={50} strokeWidth={4} />
-                  </div>
-
-                  {/* Price + Sparkline */}
-                  <div className="flex items-center justify-between gap-2 mt-3 pb-3 border-b border-slate-100 dark:border-slate-800/80">
-                    <div className="font-mono-num">
-                      <div className="text-lg font-bold text-slate-900 dark:text-white">{formatINR(s.price)}</div>
-                      <div
-                        className={`text-xs font-semibold flex items-center gap-1 ${
-                          s.changePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
-                        }`}
-                      >
-                        {s.changePct >= 0 ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
-                        {formatSignedPct(s.changePct)}
-                      </div>
-                    </div>
-                    <MiniSparkline values={spark} positive={s.changePct >= 0} width={96} height={32} />
-                  </div>
-
-                  {/* Quick Setup Strip */}
-                  <div className="grid grid-cols-4 gap-1.5 py-3 text-center font-mono-num">
-                    <div>
-                      <div className="text-[10px] text-slate-400">Entry</div>
-                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">{formatINR(s.price, 0)}</div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-red-400">SL</div>
-                      <div className="text-xs font-semibold text-red-500">{formatINR(s.analysis.setup.stopLoss, 0)}</div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-emerald-400">Target</div>
-                      <div className="text-xs font-semibold text-emerald-500">{formatINR(s.analysis.setup.target1, 0)}</div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-indigo-400">R:R</div>
-                      <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
-                        1:{s.analysis.setup.riskReward.toFixed(1)}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => openAnalyzer(s.seed.symbol)}
-                    className="flex-1 h-9 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 dark:hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-                  >
-                    Deep Analyze
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => toggleWatchlist(s.seed.symbol)}
-                    className={`h-9 px-3 rounded-lg border text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
-                      isWatched
-                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                        : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Star className={`w-3.5 h-3.5 ${isWatched ? 'fill-amber-400 text-amber-400' : ''}`} />
-                    {isWatched ? 'Saved' : 'Watch'}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        {styleFilter !== 'All' && fallbackPicks.length > 0 && (
+          <div className={matchedPicks.length > 0 ? 'mt-4' : ''}>
+            <div className="mb-3 px-3 py-2 rounded-lg bg-slate-100/80 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
+              {matchedPicks.length === 0
+                ? `No NSE leaders currently classify as primary ${styleFilter} setups — showing top confluence stocks below recalculated with ${styleFilter} risk levels.`
+                : `Showing ${matchedPicks.length} primary ${styleFilter} match${matchedPicks.length === 1 ? '' : 'es'} above · Additional high-confluence leaders below recalculated with ${styleFilter} risk levels.`}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+              {fallbackPicks.map(renderStockCard)}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 3. NSE Sector Heatmap Grid */}
@@ -476,38 +616,59 @@ export const PulseWorkspace: React.FC = () => {
       {/* 4. AI Daily Dalal Street Brief Card */}
       <section className="rounded-xl border border-indigo-500/25 bg-white dark:bg-[#111827] p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
-          <div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400 mb-1">
-              <Globe className="w-3.5 h-3.5" />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 mb-1">
+              {briefIsFallback ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              ) : (
+                <Globe className="w-3.5 h-3.5 shrink-0" />
+              )}
               <span>AI Daily Dalal Street Brief</span>
               <span className="text-slate-400 font-normal">·</span>
-              <span className="text-slate-500 dark:text-slate-400 font-normal">
-                {marketBrief.isLiveGrounded
+              <span
+                className={`font-normal ${
+                  briefIsFallback ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {briefTrulyGrounded
                   ? `Live Grounded · Updated ${formatMinutesAgo(marketBrief.updatedAt)}`
-                  : 'Baseline Brief (Tap to Ground Live)'}
+                  : briefIsFallback
+                    ? `AI Context (Non-Grounded Fallback) · Updated ${formatMinutesAgo(marketBrief.updatedAt)}`
+                    : 'Baseline Brief (Tap to Ground Live)'}
               </span>
             </div>
             <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">{marketBrief.headline}</h2>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <button
               type="button"
-              disabled={loadingBrief}
+              disabled={loadingBrief || !isOnline}
+              title={!isOnline ? 'Reconnect to fetch live market brief' : undefined}
               onClick={() => handleFetchBrief(false)}
-              className="h-9 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              className="min-h-9 py-2 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors text-center"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingBrief ? 'animate-spin' : ''}`} />
-              {loadingBrief ? 'Searching NSE Live…' : "Generate Today's Live Market Brief (Google Search)"}
+              {!isOnline ? (
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loadingBrief ? 'animate-spin' : ''}`} />
+              )}
+              <span>
+                {!isOnline
+                  ? 'Offline · Live Brief Unavailable'
+                  : loadingBrief
+                    ? 'Searching NSE Live…'
+                    : 'Live Market Brief (AI Search)'}
+              </span>
             </button>
-            {marketBrief.isLiveGrounded && (
+            {briefSyncedState && (
               <button
                 type="button"
-                disabled={loadingBrief}
+                disabled={loadingBrief || !isOnline}
                 onClick={() => handleFetchBrief(true)}
-                className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                className="min-h-9 py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Refresh Live
+                {!isOnline ? 'Offline' : 'Refresh Live'}
               </button>
             )}
           </div>

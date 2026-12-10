@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -9,6 +9,7 @@ import {
   Globe,
   RefreshCw,
   Star,
+  WifiOff,
   Zap,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -21,10 +22,12 @@ import {
   generateOHLCVCandles,
 } from '../engine/quantMath';
 import {
+  ApiRequestError,
   fetchFastStockExplanation,
   fetchLiveStockScan,
   formatMinutesAgo,
 } from '../services/geminiService';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { InteractiveChart } from '../components/InteractiveChart';
 import {
   BuyerSellerMeter,
@@ -49,7 +52,10 @@ export const AnalyzeWorkspace: React.FC = () => {
     pushToast,
   } = useApp();
 
-  const stock = stockMap[selectedSymbol] ?? Object.values(stockMap)[0];
+  const isOnline = useOnlineStatus();
+  const stock = stockMap[selectedSymbol] ?? Object.values(stockMap)[0] ?? null;
+  const currentSymbol = stock?.seed.symbol ?? '';
+
   const [timeframe, setTimeframe] = useState<Timeframe>('1D');
   const [setupStyle, setSetupStyle] = useState<TradingStyle>(profile.style);
   const [expandedPillar, setExpandedPillar] = useState<'tech' | 'fund' | 'sent'>('tech');
@@ -60,20 +66,83 @@ export const AnalyzeWorkspace: React.FC = () => {
   const [aiQuickExplain, setAiQuickExplain] = useState<string | null>(null);
   const [loadingExplain, setLoadingExplain] = useState(false);
 
-  // Recompute candles & indicators dynamically when timeframe changes (1D reuses live candles1D)
+  const activeSymbolRef = useRef<string>(currentSymbol);
+  activeSymbolRef.current = currentSymbol;
+
+  const stockRef = useRef(stock);
+  stockRef.current = stock;
+
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const explainAbortRef = useRef<AbortController | null>(null);
+
+  // Reset per-stock AI state and cancel in-flight requests whenever selectedSymbol changes or component unmounts
+  useEffect(() => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    explainAbortRef.current?.abort();
+    explainAbortRef.current = null;
+
+    setAiQuickExplain(null);
+    setScanError(null);
+    setScanningLive(false);
+    setLoadingExplain(false);
+
+    return () => {
+      scanAbortRef.current?.abort();
+      scanAbortRef.current = null;
+      explainAbortRef.current?.abort();
+      explainAbortRef.current = null;
+    };
+  }, [selectedSymbol]);
+
+  // Keep setupStyle & explainLang synchronized when user updates Trading Profile
+  useEffect(() => {
+    setSetupStyle(profile.style);
+  }, [profile.style]);
+
+  useEffect(() => {
+    setExplainLang(profile.language);
+    setAiQuickExplain(null);
+  }, [profile.language]);
+
+  // Baseline 240-bar non-1D candles memoized ONLY on symbol + timeframe (prevents 2.5s historical jitter)
+  const baseNon1DCandles = useMemo(() => {
+    const snap = stockRef.current;
+    if (!snap || timeframe === '1D') return null;
+    return generateOHLCVCandles(snap.seed, timeframe, snap.price, 240);
+  }, [currentSymbol, timeframe]);
+
+  // Update only the live tip candle on ticks for non-1D timeframes (matching 1D behavior)
   const chartData = useMemo(() => {
-    if (timeframe === '1D') {
+    if (!stock) return null;
+    if (timeframe === '1D' || !baseNon1DCandles || baseNon1DCandles.length === 0) {
       return { candles: stock.candles1D, indicators: stock.indicators };
     }
-    const tfCandles = generateOHLCVCandles(stock.seed, timeframe, stock.price, 240);
-    const tfInd = computeAllIndicators(tfCandles);
-    return { candles: tfCandles, indicators: tfInd };
-  }, [stock, timeframe]);
+    const updatedCandles = baseNon1DCandles.slice();
+    const last = updatedCandles[updatedCandles.length - 1];
+    updatedCandles[updatedCandles.length - 1] = {
+      ...last,
+      close: stock.price,
+      high: Math.max(last.high, stock.price),
+      low: Math.min(last.low, stock.price),
+    };
+    const tfInd = computeAllIndicators(updatedCandles);
+    return { candles: updatedCandles, indicators: tfInd };
+  }, [stock, timeframe, baseNon1DCandles]);
 
-  const activeSetup = useMemo(
-    () => buildTradeSetup(stock.price, stock.indicators, stock.analysis.score, stock.analysis.verdict, profile, setupStyle),
-    [stock, profile, setupStyle]
-  );
+  const activeSetup = useMemo(() => {
+    if (!stock) return null;
+    return buildTradeSetup(
+      stock.price,
+      stock.indicators,
+      stock.analysis.score,
+      stock.analysis.verdict,
+      profile,
+      setupStyle
+    );
+  }, [stock, profile, setupStyle]);
+
+  if (!stock || !chartData || !activeSetup) return null;
 
   const isWatched = watchlist.includes(stock.seed.symbol);
   const vStyle = getVerdictStyle(stock.analysis.verdict);
@@ -91,48 +160,99 @@ export const AnalyzeWorkspace: React.FC = () => {
   );
 
   const handleLiveScan = async (force = false) => {
+    if (!isOnline) {
+      setScanError('You are offline. Reconnect to fetch live NSE price & news.');
+      return;
+    }
+    scanAbortRef.current?.abort();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    const reqSymbol = stock.seed.symbol;
+
     setScanningLive(true);
     setScanError(null);
     try {
-      const { data, fromCache } = await fetchLiveStockScan(
-        stock.seed.symbol,
+      const { data, fromCache, isStale } = await fetchLiveStockScan(
+        reqSymbol,
         stock.seed.name,
         explainLang,
-        force
+        force,
+        controller.signal
       );
+      if (controller.signal.aborted || activeSymbolRef.current !== reqSymbol) return;
       setStockLiveOverlay(data);
-      pushToast(
-        fromCache ? `Cached Live Scan · ${stock.seed.symbol}` : `Live NSE Scan Complete · ${stock.seed.symbol}`,
-        `News Sentiment: ${data.sentiment} (${data.sources.length} citations)`,
-        data.sentiment === 'Bullish' ? 'emerald' : data.sentiment === 'Bearish' ? 'coral' : 'indigo'
-      );
+
+      const isGrounded = data.isLiveGrounded !== false && data.sources.length > 0;
+      if (fromCache && isStale) {
+        pushToast(
+          `Stale Cached Scan · ${reqSymbol}`,
+          `Showing last saved snapshot while live search is unavailable (${data.sentiment}).`,
+          'amber'
+        );
+      } else {
+        pushToast(
+          fromCache
+            ? `Cached Live Scan · ${reqSymbol}`
+            : isGrounded
+              ? `Live NSE Scan Complete · ${reqSymbol}`
+              : `AI Context Updated · ${reqSymbol}`,
+          isGrounded
+            ? `News Sentiment: ${data.sentiment} (${data.sources.length} citations)`
+            : `Non-grounded fallback context · Mood: ${data.sentiment}`,
+          data.sentiment === 'Bullish' ? 'emerald' : data.sentiment === 'Bearish' ? 'coral' : 'indigo'
+        );
+      }
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof ApiRequestError && err.isAborted)) return;
+      if (activeSymbolRef.current !== reqSymbol) return;
       setScanError(err instanceof Error ? err.message : 'Live scan failed.');
     } finally {
-      setScanningLive(false);
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+        setScanningLive(false);
+      }
     }
   };
 
   const handleFastAiExplain = async () => {
+    if (!isOnline) {
+      setScanError('You are offline. Reconnect to generate an AI plain-language summary.');
+      return;
+    }
+    explainAbortRef.current?.abort();
+    const controller = new AbortController();
+    explainAbortRef.current = controller;
+    const reqSymbol = stock.seed.symbol;
+
     setLoadingExplain(true);
     setScanError(null);
     try {
-      const res = await fetchFastStockExplanation({
-        symbol: stock.seed.symbol,
-        companyName: stock.seed.name,
-        price: stock.price,
-        score: stock.analysis.score,
-        verdict: stock.analysis.verdict,
-        technicalSummary: `RSI ${stock.indicators.latestRsi.toFixed(1)}, EMA20 ${stock.indicators.latestEma20}, Supertrend ${stock.indicators.latestSupertrendDir}, Vol ${stock.indicators.latestVolumeRatio}x`,
-        fundamentalSummary: `P/E ${stock.seed.fundamentals.pe} vs Sector ${stock.seed.fundamentals.sectorPe}, ROE ${stock.seed.fundamentals.roe}%, Promoter ${stock.seed.fundamentals.promoterHolding}%, Pledge ${stock.seed.fundamentals.promoterPledge}%, Delivery ${stock.seed.fundamentals.deliveryPct}%`,
-        setupSummary: `Entry ${activeSetup.entryLow}-${activeSetup.entryHigh}, SL ${activeSetup.stopLoss}, Target ${activeSetup.target1}, Qty ${activeSetup.suggestedQty}`,
-        language: explainLang,
-      });
+      const res = await fetchFastStockExplanation(
+        {
+          symbol: reqSymbol,
+          companyName: stock.seed.name,
+          price: stock.price,
+          score: stock.analysis.score,
+          verdict: stock.analysis.verdict,
+          technicalSummary: `RSI ${stock.indicators.latestRsi.toFixed(1)}, EMA20 ${stock.indicators.latestEma20}, Supertrend ${stock.indicators.latestSupertrendDir}, Vol ${stock.indicators.latestVolumeRatio}x`,
+          fundamentalSummary: `P/E ${stock.seed.fundamentals.pe} vs Sector ${stock.seed.fundamentals.sectorPe}, ROE ${stock.seed.fundamentals.roe}%, Promoter ${stock.seed.fundamentals.promoterHolding}%, Pledge ${stock.seed.fundamentals.promoterPledge}%, Delivery ${stock.seed.fundamentals.deliveryPct}%`,
+          setupSummary: `Entry ${activeSetup.entryLow}-${activeSetup.entryHigh}, SL ${activeSetup.stopLoss}, Target ${activeSetup.target1}, Qty ${activeSetup.suggestedQty}`,
+          language: explainLang,
+        },
+        false,
+        controller.signal
+      );
+      if (controller.signal.aborted || activeSymbolRef.current !== reqSymbol) return;
       setAiQuickExplain(res.explanation);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof ApiRequestError && err.isAborted)) return;
+      if (activeSymbolRef.current !== reqSymbol) return;
       setScanError(err instanceof Error ? err.message : 'AI explainer unavailable.');
     } finally {
-      setLoadingExplain(false);
+      if (explainAbortRef.current === controller) {
+        explainAbortRef.current = null;
+        setLoadingExplain(false);
+      }
     }
   };
 
@@ -162,6 +282,9 @@ export const AnalyzeWorkspace: React.FC = () => {
 
   const bullishReasons = explainLang === 'Hinglish' ? stock.analysis.bullishReasonsHi : stock.analysis.bullishReasonsEn;
   const riskWarnings = explainLang === 'Hinglish' ? stock.analysis.riskWarningsHi : stock.analysis.riskWarningsEn;
+  const overlayIsGrounded = Boolean(
+    stock.liveOverlay && stock.liveOverlay.isLiveGrounded !== false && stock.liveOverlay.sources.length > 0
+  );
 
   return (
     <div className="space-y-5">
@@ -230,22 +353,32 @@ export const AnalyzeWorkspace: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2 mt-4">
           <button
             type="button"
-            disabled={scanningLive}
+            disabled={scanningLive || !isOnline}
+            title={!isOnline ? 'Reconnect to the internet to run Live AI Search' : undefined}
             onClick={() => handleLiveScan(false)}
-            className="h-10 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            className="h-10 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${scanningLive ? 'animate-spin' : ''}`} />
-            {scanningLive ? 'Scanning Live NSE News…' : 'Fetch Live NSE Price & News (AI Search)'}
+            {!isOnline ? (
+              <WifiOff className="w-3.5 h-3.5" />
+            ) : (
+              <RefreshCw className={`w-3.5 h-3.5 ${scanningLive ? 'animate-spin' : ''}`} />
+            )}
+            {!isOnline
+              ? 'Offline · Live Search Unavailable'
+              : scanningLive
+                ? 'Scanning Live NSE News…'
+                : 'Fetch Live NSE Price & News (AI Search)'}
           </button>
 
           {stock.liveOverlay && (
             <button
               type="button"
-              disabled={scanningLive}
+              disabled={scanningLive || !isOnline}
+              title={!isOnline ? 'Offline' : undefined}
               onClick={() => handleLiveScan(true)}
-              className="h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              Refresh Live
+              {!isOnline ? 'Offline' : 'Refresh Live'}
             </button>
           )}
 
@@ -254,7 +387,7 @@ export const AnalyzeWorkspace: React.FC = () => {
             onClick={() =>
               openPaperOrderModal({
                 symbol: stock.seed.symbol,
-                qty: Math.max(1, activeSetup.suggestedQty),
+                qty: activeSetup.suggestedQty,
                 entryPrice: stock.price,
                 stopLoss: activeSetup.stopLoss,
                 target: activeSetup.target1,
@@ -303,7 +436,7 @@ export const AnalyzeWorkspace: React.FC = () => {
           </button>
         </div>
 
-        {/* Live Grounded Banner if Fetched */}
+        {/* Live Grounded / Fallback Banner */}
         {scanError && (
           <div className="mt-3 p-3 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
             {scanError}
@@ -311,11 +444,32 @@ export const AnalyzeWorkspace: React.FC = () => {
         )}
 
         {stock.liveOverlay && (
-          <div className="mt-4 p-3.5 rounded-xl bg-indigo-500/8 border border-indigo-500/25">
+          <div
+            className={`mt-4 p-3.5 rounded-xl border ${
+              overlayIsGrounded
+                ? 'bg-indigo-500/8 border-indigo-500/25'
+                : 'bg-amber-500/8 border-amber-500/25'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300">
-                <Globe className="w-3.5 h-3.5" />
-                <span>Live Grounded · Updated {formatMinutesAgo(stock.liveOverlay.updatedAt)}</span>
+              <div
+                className={`flex items-center gap-1.5 font-semibold ${
+                  overlayIsGrounded
+                    ? 'text-indigo-700 dark:text-indigo-300'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {overlayIsGrounded ? (
+                  <>
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>Live Grounded · Updated {formatMinutesAgo(stock.liveOverlay.updatedAt)}</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>AI Context (Non-Grounded Fallback) · Updated {formatMinutesAgo(stock.liveOverlay.updatedAt)}</span>
+                  </>
+                )}
               </div>
               <span
                 className={`font-bold ${
@@ -490,17 +644,14 @@ export const AnalyzeWorkspace: React.FC = () => {
                 </strong>{' '}
                 (Total Cost: <strong className="font-mono-num">{formatINR(activeSetup.totalCapitalRequired, 0)}</strong>).
               </>
-            ) : stock.analysis.verdict === 'AVOID / SELL' || stock.analysis.score < 50 ? (
+            ) : activeSetup.action === 'AVOID' || stock.analysis.score < 50 ? (
               <span className="text-red-500 font-medium">
                 Confluence score is below threshold ({stock.analysis.score}/100). Capital preservation recommended — avoid fresh long entries until structure improves.
               </span>
             ) : (
               <span className="text-amber-600 dark:text-amber-400 font-medium">
-                1 share ({formatINR(stock.price, 1)}) exceeds your current trading capital (
-                <strong className="font-mono-num">{formatINR(profile.capital, 0)}</strong>) or{' '}
-                {profile.riskPct}% per-trade risk budget (
-                <strong className="font-mono-num">{formatINR(activeSetup.maxRiskRupees, 0)}</strong>). Increase
-                capital or risk limit in your Trading Profile to size this setup safely.
+                {activeSetup.sizingWarning ??
+                  `1 share at ${formatINR(stock.price, 1)} or the stop-loss risk exceeds your current capital/risk budget — adjust capital or risk % in Profile.`}
               </span>
             )}
           </div>
@@ -510,16 +661,22 @@ export const AnalyzeWorkspace: React.FC = () => {
             onClick={() =>
               openPaperOrderModal({
                 symbol: stock.seed.symbol,
-                qty: Math.max(1, activeSetup.suggestedQty),
+                qty: activeSetup.suggestedQty,
                 entryPrice: stock.price,
                 stopLoss: activeSetup.stopLoss,
                 target: activeSetup.target1,
                 tradeType: setupStyle === 'Intraday' ? 'Intraday' : 'Delivery',
               })
             }
-            className="w-full h-11 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-bold transition-colors"
+            className={`w-full h-11 rounded-xl text-white text-xs sm:text-sm font-bold transition-colors ${
+              activeSetup.action === 'AVOID'
+                ? 'bg-amber-600 hover:bg-amber-500'
+                : 'bg-indigo-600 hover:bg-indigo-500'
+            }`}
           >
-            Simulate This Setup in Paper Portfolio
+            {activeSetup.action === 'AVOID'
+              ? 'Paper Trade Anyway (Caution: AVOID)'
+              : 'Simulate This Setup in Paper Portfolio'}
           </button>
 
           <SebiDisclaimer compact />
@@ -562,11 +719,13 @@ export const AnalyzeWorkspace: React.FC = () => {
             </div>
             <button
               type="button"
-              disabled={loadingExplain}
+              disabled={loadingExplain || !isOnline}
+              title={!isOnline ? 'Reconnect to generate AI summary' : undefined}
               onClick={handleFastAiExplain}
-              className="h-9 px-3 rounded-lg border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/18 text-indigo-700 dark:text-indigo-300 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+              className="h-9 px-3 rounded-lg border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/18 text-indigo-700 dark:text-indigo-300 text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {loadingExplain ? 'Generating…' : 'AI Plain Summary'}
+              {!isOnline && <WifiOff className="w-3.5 h-3.5" />}
+              {!isOnline ? 'Offline' : loadingExplain ? 'Generating…' : 'AI Plain Summary'}
             </button>
           </div>
         </div>

@@ -1,8 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  createInitialFiiDii,
+  createInitialMarketBrief,
   INITIAL_BENCHMARKS,
-  INITIAL_FII_DII,
-  INITIAL_MARKET_BRIEF,
   NSE_UNIVERSE,
 } from '../data/nseUniverse';
 import {
@@ -75,7 +75,12 @@ const DEFAULT_PROFILE: UserProfile = {
   language: 'English',
 };
 
-const DEFAULT_WATCHLIST = ['RELIANCE', 'HAL', 'ICICIBANK', 'BEL', 'TCS', 'TATAMOTORS'];
+const DEFAULT_WATCHLIST = ['RELIANCE', 'HAL', 'ICICIBANK', 'BEL', 'TCS', 'TMPV'];
+
+function normalizeSymbolAlias(symbol: string): string {
+  const clean = symbol.trim().toUpperCase();
+  return clean === 'TATAMOTORS' ? 'TMPV' : clean;
+}
 
 function createDefaultPositions(): PaperPosition[] {
   const now = Date.now();
@@ -201,8 +206,8 @@ function createDefaultPersistedState(): PersistedState {
     watchlist: [...DEFAULT_WATCHLIST],
     alerts: createDefaultAlerts(),
     liveOverlays: {},
-    fiiDii: { ...INITIAL_FII_DII, sources: [...INITIAL_FII_DII.sources] },
-    marketBrief: { ...INITIAL_MARKET_BRIEF, sources: [...INITIAL_MARKET_BRIEF.sources] },
+    fiiDii: createInitialFiiDii(),
+    marketBrief: createInitialMarketBrief(),
     chatMessages: createDefaultChat(),
     completedLessons: [],
   };
@@ -477,7 +482,7 @@ function sanitizePersistedState(raw: unknown): PersistedState {
         new Set(
           raw.watchlist
             .filter((s): s is string => typeof s === 'string')
-            .map((s) => s.trim().toUpperCase())
+            .map((s) => normalizeSymbolAlias(s))
             .filter((s) => Boolean(NSE_SEED_MAP[s]))
         )
       )
@@ -1031,7 +1036,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Actions
   const openAnalyzer = useCallback(
     (symbol: string) => {
-      const normalized = symbol.trim().toUpperCase();
+      const normalized = normalizeSymbolAlias(symbol);
       if (!stockMapRef.current[normalized]) {
         pushToast('Symbol Unavailable', `${normalized || 'Stock'} is not in the active NSE universe.`, 'amber');
         return;

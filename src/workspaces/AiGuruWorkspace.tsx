@@ -4,22 +4,160 @@ import {
   BookOpen,
   Bot,
   CheckCircle2,
+  Globe,
   Send,
+  Sparkles,
   Trash2,
+  WifiOff,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ACADEMY_LESSONS, NSE_UNIVERSE } from '../data/nseUniverse';
 import { formatINR, formatSignedPct } from '../engine/quantMath';
-import { sendAiGuruChat } from '../services/geminiService';
+import { ApiRequestError, sendAiGuruChat } from '../services/geminiService';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { CitationLinks, SebiDisclaimer, getVerdictStyle } from '../components/MarketWidgets';
 import { ChatMessage } from '../types';
 
+const PRIMARY_AUTO_SYMBOL =
+  NSE_UNIVERSE.find((s) => s.symbol === 'TMPV' || s.symbol === 'TATAMOTORS')?.symbol ??
+  NSE_UNIVERSE.find((s) => s.symbol === 'RELIANCE')?.symbol ??
+  NSE_UNIVERSE[0]?.symbol ??
+  'RELIANCE';
+
+const PRIMARY_BANK_SYMBOL =
+  NSE_UNIVERSE.find((s) => s.symbol === 'HDFCBANK')?.symbol ??
+  NSE_UNIVERSE[1]?.symbol ??
+  'HDFCBANK';
+
 const STARTER_CHIPS = [
   'I have ₹15,000 for 2 weeks swing trade, low risk — top 3 NSE setups?',
-  "Check today's latest news on TATAMOTORS and HDFCBANK",
+  `Check today's latest news on ${PRIMARY_AUTO_SYMBOL} and ${PRIMARY_BANK_SYMBOL}`,
   'Audit my current Paper Portfolio risk & diversification',
   'Explain Stop-Loss, RSI, and Delivery % in simple Hinglish',
 ];
+
+function makeMsgId(prefix: 'u' | 'a' | 'e'): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function renderInlineMarkdown(text: string, isError?: boolean): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+?\*\*)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return (
+        <strong
+          key={idx}
+          className={
+            isError
+              ? 'font-semibold'
+              : 'font-semibold text-slate-900 dark:text-white'
+          }
+        >
+          {token.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{token}</React.Fragment>;
+  });
+}
+
+const MarkdownMessage: React.FC<{ content: string; isError?: boolean }> = ({
+  content,
+  isError,
+}) => {
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Heading (#, ##, ###)
+    const headingMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push(
+        <div
+          key={`h-${i}`}
+          className={`font-bold pt-1 ${
+            isError ? '' : 'text-slate-900 dark:text-white'
+          }`}
+        >
+          {renderInlineMarkdown(headingMatch[1], isError)}
+        </div>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Unordered bullet list (- or * or •)
+    if (/^\s*[-*•]\s+/.test(raw)) {
+      const items: string[] = [];
+      const start = i;
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*•]\s+/, '').trim());
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`ul-${start}`} className="list-disc pl-4 space-y-1">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item, isError)}</li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    // Ordered numbered list (1. or 1))
+    if (/^\s*\d+[.)]\s+/.test(raw)) {
+      const items: string[] = [];
+      const start = i;
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+[.)]\s+/, '').trim());
+        i += 1;
+      }
+      blocks.push(
+        <ol key={`ol-${start}`} className="list-decimal pl-4 space-y-1">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item, isError)}</li>
+          ))}
+        </ol>
+      );
+      continue;
+    }
+
+    // Ordinary paragraph (merge consecutive plain lines)
+    const paraLines: string[] = [];
+    const start = i;
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !/^#{1,3}\s+/.test(lines[i].trim()) &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(
+      <p key={`p-${start}`} className="leading-relaxed">
+        {paraLines.map((line, idx) => (
+          <React.Fragment key={idx}>
+            {idx > 0 && <br />}
+            {renderInlineMarkdown(line, isError)}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+  }
+
+  return <div className="space-y-2">{blocks}</div>;
+};
 
 function extractMentionedSymbols(text: string): string[] {
   const upper = text.toUpperCase();
@@ -52,12 +190,24 @@ export const AiGuruWorkspace: React.FC = () => {
     markLessonComplete,
   } = useApp();
 
+  const isOnline = useOnlineStatus();
   const [subTab, setSubTab] = useState<'chat' | 'academy'>('chat');
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [activeLessonId, setActiveLessonId] = useState(ACADEMY_LESSONS[0].id);
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, number>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const chatSessionIdRef = useRef(0);
+
+  // Abort any in-flight chat request on unmount
+  useEffect(() => {
+    return () => {
+      chatSessionIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   const appContextSummary = useMemo(() => {
     const active = stockMap[selectedSymbol];
@@ -91,37 +241,60 @@ export const AiGuruWorkspace: React.FC = () => {
     };
   }, [stocks, stockMap, selectedSymbol, positions, paperCash]);
 
+  const handleClearChat = () => {
+    chatSessionIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setSending(false);
+    clearChat();
+  };
+
   const sendMessage = async (textToSend: string) => {
     const trimmed = textToSend.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || !isOnline) return;
+
+    const sessionId = chatSessionIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     const userMsg: ChatMessage = {
-      id: `u-${Date.now()}`,
+      id: makeMsgId('u'),
       role: 'user',
       content: trimmed,
       timestamp: Date.now(),
     };
+    const history = chatMessages
+      .filter((m) => !m.isError)
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.content }));
+
     appendChatMessage(userMsg);
     setInput('');
     setSending(true);
 
     try {
-      const history = chatMessages.slice(-6).map((m) => ({ role: m.role, content: m.content }));
-      const res = await sendAiGuruChat({
-        message: trimmed,
-        history,
-        context: {
-          capital: profile.capital,
-          style: profile.style,
-          riskPct: profile.riskPct,
-          language: profile.language,
-          ...appContextSummary,
+      const res = await sendAiGuruChat(
+        {
+          message: trimmed,
+          history,
+          context: {
+            capital: profile.capital,
+            style: profile.style,
+            riskPct: profile.riskPct,
+            language: profile.language,
+            ...appContextSummary,
+          },
         },
-      });
+        controller.signal
+      );
+
+      if (controller.signal.aborted || chatSessionIdRef.current !== sessionId) {
+        return;
+      }
 
       const mentionedSymbols = extractMentionedSymbols(res.reply);
       const botMsg: ChatMessage = {
-        id: `a-${Date.now()}`,
+        id: makeMsgId('a'),
         role: 'assistant',
         content: res.reply,
         mentionedSymbols,
@@ -131,28 +304,44 @@ export const AiGuruWorkspace: React.FC = () => {
       };
       appendChatMessage(botMsg);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        chatSessionIdRef.current !== sessionId ||
+        (err instanceof ApiRequestError && err.isAborted)
+      ) {
+        return;
+      }
       appendChatMessage({
-        id: `e-${Date.now()}`,
+        id: makeMsgId('e'),
         role: 'assistant',
         content: err instanceof Error ? err.message : 'Unable to reach BharatQuant AI Guru right now.',
         timestamp: Date.now(),
         isError: true,
       });
     } finally {
-      setSending(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setSending(false);
+      }
     }
   };
 
   // Auto-send prompt if navigated from "Ask AI Guru" button in Analyzer
+  // Wait if a reply is currently in flight so prompts are never silently dropped
   useEffect(() => {
-    if (pendingGuruPrompt) {
-      setSubTab('chat');
-      const prompt = pendingGuruPrompt;
+    if (!pendingGuruPrompt) return;
+    setSubTab('chat');
+    if (sending) return;
+    if (!isOnline) {
+      setInput(pendingGuruPrompt);
       clearPendingGuruPrompt();
-      sendMessage(prompt);
+      return;
     }
+    const prompt = pendingGuruPrompt;
+    clearPendingGuruPrompt();
+    void sendMessage(prompt);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingGuruPrompt]);
+  }, [pendingGuruPrompt, sending, isOnline]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -205,7 +394,7 @@ export const AiGuruWorkspace: React.FC = () => {
       </div>
 
       {subTab === 'chat' ? (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] flex flex-col h-[calc(100vh-250px)] min-h-[500px]">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] flex flex-col h-[calc(100dvh-230px)] min-h-[380px] sm:min-h-[500px]">
           {/* Chat Context Bar */}
           <div className="px-4 py-2.5 border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
             <span className="truncate">
@@ -213,7 +402,7 @@ export const AiGuruWorkspace: React.FC = () => {
             </span>
             <button
               type="button"
-              onClick={clearChat}
+              onClick={handleClearChat}
               className="inline-flex items-center gap-1 text-slate-400 hover:text-red-500 shrink-0"
               title="Clear chat history"
             >
@@ -222,20 +411,58 @@ export const AiGuruWorkspace: React.FC = () => {
             </button>
           </div>
 
+          {!isOnline && (
+            <div className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/20 flex items-center gap-2 text-[11px] text-amber-700 dark:text-amber-300">
+              <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              <span>Offline — AI Guru needs internet, while Micro-Academy works 100% offline.</span>
+            </div>
+          )}
+
           {/* Messages Feed */}
           <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-4">
-            {chatMessages.map((msg) => (
-              <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div
-                  className={`max-w-[92%] sm:max-w-[82%] rounded-2xl px-4 py-3 text-xs sm:text-sm leading-relaxed ${
-                    msg.role === 'user'
-                      ? 'bg-indigo-600 text-white rounded-br-sm'
-                      : msg.isError
-                      ? 'bg-red-500/10 border border-red-500/25 text-red-600 dark:text-red-400 rounded-bl-sm'
-                      : 'bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 rounded-bl-sm'
-                  }`}
-                >
-                  <div className="whitespace-pre-line">{msg.content}</div>
+            {chatMessages.map((msg) => {
+              const showAiModeBadge =
+                msg.role === 'assistant' &&
+                !msg.isError &&
+                msg.id !== 'welcome-guru' &&
+                (Boolean(msg.modelUsed) || Boolean(msg.sources && msg.sources.length > 0));
+              const isLiveSearchReply = Boolean(msg.sources && msg.sources.length > 0);
+
+              return (
+                <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                  <div
+                    className={`max-w-[92%] sm:max-w-[82%] rounded-2xl px-4 py-3 text-xs sm:text-sm leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'bg-indigo-600 text-white rounded-br-sm'
+                        : msg.isError
+                        ? 'bg-red-500/10 border border-red-500/25 text-red-600 dark:text-red-400 rounded-bl-sm'
+                        : 'bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 rounded-bl-sm'
+                    }`}
+                  >
+                    {showAiModeBadge && (
+                      <div className="mb-1.5 flex items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                            isLiveSearchReply
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25'
+                              : 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20'
+                          }`}
+                        >
+                          {isLiveSearchReply ? (
+                            <Globe className="w-2.5 h-2.5" />
+                          ) : (
+                            <Sparkles className="w-2.5 h-2.5" />
+                          )}
+                          {isLiveSearchReply ? 'Live Search' : 'Fast AI'}
+                        </span>
+                      </div>
+                    )}
+
+                    {msg.role === 'user' ? (
+                      <div className="whitespace-pre-line">{msg.content}</div>
+                    ) : (
+                      <MarkdownMessage content={msg.content} isError={msg.isError} />
+                    )}
 
                   {/* Interactive Mini Stock Setup Cards embedded in AI replies */}
                   {msg.role === 'assistant' && msg.mentionedSymbols && msg.mentionedSymbols.length > 0 && (
@@ -284,9 +511,10 @@ export const AiGuruWorkspace: React.FC = () => {
                   {msg.sources && msg.sources.length > 0 && (
                     <CitationLinks sources={msg.sources} label="Google Search Sources" />
                   )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
 
             {sending && (
               <div className="flex justify-start">
@@ -303,9 +531,9 @@ export const AiGuruWorkspace: React.FC = () => {
               <button
                 key={chip}
                 type="button"
-                disabled={sending}
+                disabled={sending || !isOnline}
                 onClick={() => sendMessage(chip)}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090D16] hover:border-indigo-500/40 text-[11px] font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0 transition-colors"
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090D16] hover:border-indigo-500/40 disabled:opacity-50 disabled:cursor-not-allowed text-[11px] font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0 transition-colors"
               >
                 {chip}
               </button>
@@ -324,16 +552,21 @@ export const AiGuruWorkspace: React.FC = () => {
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask about NSE setups, today's stock news, Hinglish concepts, or portfolio audit..."
-              className="flex-1 h-11 px-3.5 rounded-xl bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+              disabled={!isOnline}
+              placeholder={
+                isOnline
+                  ? "Ask about NSE setups, today's stock news, Hinglish concepts, or portfolio audit..."
+                  : 'Offline — reconnect to chat with BharatQuant AI Guru...'
+              }
+              className="flex-1 h-11 px-3.5 rounded-xl bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 disabled:opacity-60"
             />
             <button
               type="submit"
-              disabled={sending || !input.trim()}
-              className="h-11 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+              disabled={sending || !isOnline || !input.trim()}
+              className="h-11 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
             >
-              <Send className="w-4 h-4" />
-              <span className="hidden sm:inline">Ask Guru</span>
+              {!isOnline ? <WifiOff className="w-4 h-4" /> : <Send className="w-4 h-4" />}
+              <span className="hidden sm:inline">{!isOnline ? 'Offline' : 'Ask Guru'}</span>
             </button>
           </form>
         </div>
@@ -419,7 +652,15 @@ export const AiGuruWorkspace: React.FC = () => {
 
             {/* Interactive Mini Quiz */}
             <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
-              <div className="text-xs font-bold text-slate-900 dark:text-white mb-2">Quick Check Quiz</div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="text-xs font-bold text-slate-900 dark:text-white">Quick Check Quiz</div>
+                {completedLessons.includes(activeLesson.id) && chosenOpt === undefined && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/30 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Completed · Quiz Passed
+                  </span>
+                )}
+              </div>
               <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 mb-3">{activeLesson.quiz.question}</p>
               <div className="space-y-2">
                 {activeLesson.quiz.options.map((opt, idx) => {

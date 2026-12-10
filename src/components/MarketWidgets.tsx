@@ -1,11 +1,24 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { ExternalLink, ShieldAlert } from 'lucide-react';
 import { CitationSource, Verdict } from '../types';
 
+function isSafeHttpUrl(uri: unknown): uri is string {
+  if (typeof uri !== 'string') return false;
+  const trimmed = uri.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 export function getScoreColor(score: number): string {
-  if (score >= 80) return '#10B981'; // Emerald
-  if (score >= 66) return '#6366F1'; // Electric Indigo
-  if (score >= 50) return '#F59E0B'; // Amber
+  const safeScore = Number.isFinite(score) ? score : 0;
+  if (safeScore >= 80) return '#10B981'; // Emerald
+  if (safeScore >= 66) return '#6366F1'; // Electric Indigo
+  if (safeScore >= 50) return '#F59E0B'; // Amber
   return '#EF4444'; // Coral
 }
 
@@ -44,9 +57,11 @@ export const ScoreRing: React.FC<{
   strokeWidth?: number;
   label?: string;
 }> = ({ score, size = 52, strokeWidth = 4.5, label }) => {
-  const radius = (size - strokeWidth * 2) / 2;
+  const radius = Math.max(1, (size - strokeWidth * 2) / 2);
   const circumference = 2 * Math.PI * radius;
-  const clamped = Math.max(0, Math.min(100, score));
+  const safeScore = Number.isFinite(score) ? score : 0;
+  const clamped = Math.max(0, Math.min(100, safeScore));
+  const displayScore = Math.round(clamped);
   const offset = circumference - (clamped / 100) * circumference;
   const color = getScoreColor(clamped);
 
@@ -81,7 +96,7 @@ export const ScoreRing: React.FC<{
             size >= 88 ? 'text-2xl' : size >= 64 ? 'text-lg' : 'text-xs'
           }`}
         >
-          {clamped}
+          {displayScore}
         </span>
         {label && <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">{label}</span>}
       </div>
@@ -95,16 +110,18 @@ export const MiniSparkline: React.FC<{
   width?: number;
   height?: number;
 }> = ({ values, positive, width = 88, height = 28 }) => {
-  if (values.length < 2) return null;
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const range = max - min || 1;
+  const finiteValues = Array.isArray(values) ? values.filter(Number.isFinite) : [];
+  if (finiteValues.length < 2) return null;
+  const min = Math.min(...finiteValues);
+  const max = Math.max(...finiteValues);
+  const isFlat = max === min;
+  const range = max - min;
   const pad = 2;
 
-  const points = values
+  const points = finiteValues
     .map((v, i) => {
-      const x = pad + (i / (values.length - 1)) * (width - pad * 2);
-      const y = height - pad - ((v - min) / range) * (height - pad * 2);
+      const x = pad + (i / (finiteValues.length - 1)) * (width - pad * 2);
+      const y = isFlat ? height / 2 : height - pad - ((v - min) / range) * (height - pad * 2);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
@@ -119,7 +136,9 @@ export const MiniSparkline: React.FC<{
 };
 
 export const MMIGauge: React.FC<{ value: number }> = ({ value }) => {
-  const clamped = Math.max(0, Math.min(100, value));
+  const gradId = useId();
+  const safeValue = Number.isFinite(value) ? value : 50;
+  const clamped = Math.max(0, Math.min(100, safeValue));
   let zone = 'Neutral';
   let zoneColor = 'text-amber-500';
   if (clamped < 25) {
@@ -152,7 +171,7 @@ export const MMIGauge: React.FC<{ value: number }> = ({ value }) => {
     <div className="flex flex-col items-center">
       <svg viewBox="0 0 200 112" className="w-full max-w-[210px] h-auto">
         <defs>
-          <linearGradient id="mmiArcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+          <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="0%">
             <stop offset="0%" stopColor="#10B981" />
             <stop offset="35%" stopColor="#84CC16" />
             <stop offset="55%" stopColor="#F59E0B" />
@@ -173,7 +192,7 @@ export const MMIGauge: React.FC<{ value: number }> = ({ value }) => {
         <path
           d="M 22 92 A 78 78 0 0 1 178 92"
           fill="none"
-          stroke="url(#mmiArcGrad)"
+          stroke={`url(#${gradId})`}
           strokeWidth="12"
           strokeLinecap="round"
         />
@@ -201,7 +220,8 @@ export const MMIGauge: React.FC<{ value: number }> = ({ value }) => {
 };
 
 export const BuyerSellerMeter: React.FC<{ buyerPct: number; compact?: boolean }> = ({ buyerPct, compact = false }) => {
-  const b = Math.max(10, Math.min(90, Math.round(buyerPct)));
+  const safeBuyerPct = Number.isFinite(buyerPct) ? buyerPct : 50;
+  const b = Math.max(0, Math.min(100, Math.round(safeBuyerPct)));
   const s = 100 - b;
   return (
     <div className="w-full">
@@ -227,23 +247,30 @@ export const CitationLinks: React.FC<{ sources: CitationSource[]; label?: string
   sources,
   label = 'Grounded Sources',
 }) => {
-  if (!sources || sources.length === 0) return null;
+  const safeSources = Array.isArray(sources)
+    ? sources.filter((src) => Boolean(src) && isSafeHttpUrl(src.uri))
+    : [];
+  if (safeSources.length === 0) return null;
+
   return (
     <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-slate-800/80">
       <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1.5">{label}</div>
       <div className="flex flex-wrap gap-1.5">
-        {sources.map((src, i) => (
-          <a
-            key={`${src.uri}-${i}`}
-            href={src.uri}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 transition-colors max-w-[220px]"
-          >
-            <ExternalLink className="w-3 h-3 shrink-0" />
-            <span className="truncate">{src.title}</span>
-          </a>
-        ))}
+        {safeSources.map((src, i) => {
+          const safeHref = new URL(src.uri.trim()).href;
+          return (
+            <a
+              key={`${safeHref}-${i}`}
+              href={safeHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 transition-colors max-w-[220px]"
+            >
+              <ExternalLink className="w-3 h-3 shrink-0" />
+              <span className="truncate">{src.title || safeHref}</span>
+            </a>
+          );
+        })}
       </div>
     </div>
   );

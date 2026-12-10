@@ -25,7 +25,7 @@ const AppShell: React.FC = () => {
       <div className="flex flex-1 min-h-0">
         <DesktopSidebar />
 
-        <main className="flex-1 min-w-0 px-3.5 sm:px-6 py-4 sm:py-6 pb-20 md:pb-8 max-w-[1440px] mx-auto w-full">
+        <main className="flex-1 min-w-0 px-3.5 sm:px-6 py-4 sm:py-6 pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-8 max-w-[1440px] mx-auto w-full">
           {activeTab === 'pulse' && <PulseWorkspace />}
           {activeTab === 'scanner' && <ScannerWorkspace />}
           {activeTab === 'analyze' && <AnalyzeWorkspace />}

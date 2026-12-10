@@ -5,11 +5,11 @@ export const NSE_SECTORS: SectorName[] = [
   'NIFTY IT',
   'NIFTY AUTO',
   'NIFTY PHARMA',
-  'NIFTY FMCG',
+  'FMCG & CONSUMER',
   'NIFTY ENERGY',
-  'NIFTY METAL',
+  'INFRA & METALS',
   'DEFENCE & PSU',
-  'NEW-AGE TECH',
+  'TELECOM & TECH',
 ];
 
 export const INITIAL_BENCHMARKS: BenchmarkIndex[] = [
@@ -21,28 +21,36 @@ export const INITIAL_BENCHMARKS: BenchmarkIndex[] = [
   { id: 'indiavix', name: 'INDIA VIX', value: 13.42, prevClose: 14.15, change: -0.73, changePct: -5.16, isVolatility: true },
 ];
 
-export const INITIAL_FII_DII: FiiDiiSnapshot = {
-  dateLabel: 'Latest NSE Provisional Cash Data',
-  fiiNetCr: -1248.6,
-  diiNetCr: 2894.3,
-  interpretation:
-    'Strong domestic SIP & DII inflows (+₹2,894 Cr) comfortably absorbed FII cash selling (-₹1,249 Cr), keeping net institutional cushion firmly positive at +₹1,646 Cr.',
-  sources: [],
-  updatedAt: Date.now() - 1000 * 60 * 18,
-  isLiveGrounded: false,
-};
+export function createInitialFiiDii(): FiiDiiSnapshot {
+  return {
+    dateLabel: 'Baseline Demo Snapshot · Tap Sync for Live NSE',
+    fiiNetCr: -1248.6,
+    diiNetCr: 2894.3,
+    interpretation:
+      'Strong domestic SIP & DII inflows (+₹2,894 Cr) comfortably absorbed FII cash selling (-₹1,249 Cr), keeping net institutional cushion firmly positive at +₹1,646 Cr.',
+    sources: [],
+    updatedAt: Date.now() - 1000 * 60 * 18,
+    isLiveGrounded: false,
+  };
+}
 
-export const INITIAL_MARKET_BRIEF: MarketBriefSnapshot = {
-  headline: 'DII Absorption & Defence/Banking Strength Anchor Dalal Street',
-  summary:
-    'Click "Generate Today\'s Live Market Brief (Google Search)" to fetch real-time NIFTY 50, SENSEX, RBI policy cues, FII/DII flows, and live sectoral movers with clickable web citations powered by Gemini.',
-  niftyDriver: 'Private banks (ICICI Bank, HDFC Bank) and Defence PSUs (HAL, BEL) lead institutional delivery accumulation.',
-  sectorFocus: 'DEFENCE & PSU, NIFTY BANK, and NEW-AGE TECH outperform while selective IT and Paints consolidate near support.',
-  globalRbiCues: 'India VIX near 13.4 indicates controlled volatility; watch US yields, crude oil trajectory, and domestic CPI prints.',
-  sources: [],
-  updatedAt: Date.now() - 1000 * 60 * 30,
-  isLiveGrounded: false,
-};
+export function createInitialMarketBrief(): MarketBriefSnapshot {
+  return {
+    headline: 'DII Absorption & Defence/Banking Strength Anchor Dalal Street',
+    summary:
+      'Click "Generate Today\'s Live Market Brief (Google Search)" to fetch real-time NIFTY 50, SENSEX, RBI policy cues, FII/DII flows, and live sectoral movers with clickable web citations powered by Gemini.',
+    niftyDriver: 'Private banks (ICICI Bank, HDFC Bank) and Defence PSUs (HAL, BEL) lead institutional delivery accumulation.',
+    sectorFocus: 'DEFENCE & PSU, NIFTY BANK, and TELECOM & TECH outperform while selective IT and Paints consolidate near support.',
+    globalRbiCues: 'India VIX near 13.4 indicates controlled volatility; watch US yields, crude oil trajectory, and domestic CPI prints.',
+    sources: [],
+    updatedAt: Date.now() - 1000 * 60 * 30,
+    isLiveGrounded: false,
+  };
+}
+
+export const INITIAL_FII_DII: FiiDiiSnapshot = createInitialFiiDii();
+
+export const INITIAL_MARKET_BRIEF: MarketBriefSnapshot = createInitialMarketBrief();
 
 export const NSE_UNIVERSE: StockSeed[] = [
   {
@@ -198,7 +206,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'BHARTIARTL',
     name: 'Bharti Airtel Ltd',
-    sector: 'NEW-AGE TECH',
+    sector: 'TELECOM & TECH',
     capSize: 'Large Cap',
     basePrice: 1684.5,
     prevClose: 1652.0,
@@ -223,7 +231,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'ITC',
     name: 'ITC Ltd',
-    sector: 'NIFTY FMCG',
+    sector: 'FMCG & CONSUMER',
     capSize: 'Large Cap',
     basePrice: 486.25,
     prevClose: 481.6,
@@ -248,7 +256,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'LT',
     name: 'Larsen & Toubro Ltd',
-    sector: 'NIFTY METAL',
+    sector: 'INFRA & METALS',
     capSize: 'Large Cap',
     basePrice: 3692.0,
     prevClose: 3638.5,
@@ -275,10 +283,10 @@ export const NSE_UNIVERSE: StockSeed[] = [
     name: 'Bajaj Finance Ltd',
     sector: 'NIFTY BANK',
     capSize: 'Large Cap',
-    basePrice: 7185.0,
-    prevClose: 7092.4,
-    week52Low: 6187.8,
-    week52High: 7830.0,
+    basePrice: 1018.4,
+    prevClose: 1004.8,
+    week52Low: 658.0,
+    week52High: 1112.5,
     fundamentals: {
       pe: 29.4,
       sectorPe: 24.0,
@@ -290,40 +298,40 @@ export const NSE_UNIVERSE: StockSeed[] = [
       promoterPledge: 0.0,
       deliveryPct: 56.4,
       dividendYield: 0.5,
-      marketCapCr: 444900,
+      marketCapCr: 631400,
     },
     trend: { seed: 110, drift: 0.0013, recentBias: 0.0044, volatility: 0.016, volumeSurge: 1.62, buyerRatio: 62, institutionalBias: 'Accumulating' },
-    about: 'Dominant Indian consumer NBFC compounding AUM above 25% YoY with deep digital lending ecosystem.',
+    about: 'Dominant Indian consumer NBFC compounding AUM above 25% YoY; baseline prices adjusted for the June 2025 2:1 split & 4:1 bonus (10x).',
   },
   {
-    symbol: 'TATAMOTORS',
-    name: 'Tata Motors Ltd',
+    symbol: 'TMPV',
+    name: 'Tata Motors Passenger Vehicles Ltd',
     sector: 'NIFTY AUTO',
     capSize: 'Large Cap',
-    basePrice: 842.6,
-    prevClose: 866.2,
-    week52Low: 765.0,
-    week52High: 1179.0,
+    basePrice: 368.4,
+    prevClose: 378.2,
+    week52Low: 312.0,
+    week52High: 458.5,
     fundamentals: {
-      pe: 10.4,
+      pe: 12.6,
       sectorPe: 24.5,
-      roe: 34.2,
-      revenueGrowthYoY: 14.2,
-      profitGrowthYoY: 28.6,
-      debtToEquity: 0.88,
+      roe: 28.4,
+      revenueGrowthYoY: 11.8,
+      profitGrowthYoY: 19.4,
+      debtToEquity: 0.72,
       promoterHolding: 42.58,
       promoterPledge: 0.0,
       deliveryPct: 47.6,
       dividendYield: 0.71,
-      marketCapCr: 310200,
+      marketCapCr: 135800,
     },
     trend: { seed: 111, drift: -0.0005, recentBias: -0.0096, volatility: 0.018, volumeSurge: 1.48, buyerRatio: 39, institutionalBias: 'Distributing' },
-    about: 'India’s EV passenger leader and JLR parent currently undergoing a steep short-term pullback into oversold territory.',
+    about: 'Post-Oct 2025 demerged Tata Motors Passenger Vehicles & JLR entity (NSE: TMPV), India’s EV passenger leader undergoing a short-term pullback into oversold territory.',
   },
   {
     symbol: 'TATASTEEL',
     name: 'Tata Steel Ltd',
-    sector: 'NIFTY METAL',
+    sector: 'INFRA & METALS',
     capSize: 'Large Cap',
     basePrice: 146.8,
     prevClose: 150.4,
@@ -498,7 +506,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'ETERNAL',
     name: 'Eternal Ltd (Zomato)',
-    sector: 'NEW-AGE TECH',
+    sector: 'TELECOM & TECH',
     capSize: 'Large Cap',
     basePrice: 268.8,
     prevClose: 257.9,
@@ -523,7 +531,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'TRENT',
     name: 'Trent Ltd (Zudio & Westside)',
-    sector: 'NIFTY FMCG',
+    sector: 'FMCG & CONSUMER',
     capSize: 'Large Cap',
     basePrice: 6945.0,
     prevClose: 6762.0,
@@ -548,7 +556,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'ADANIENT',
     name: 'Adani Enterprises Ltd',
-    sector: 'NIFTY METAL',
+    sector: 'INFRA & METALS',
     capSize: 'Large Cap',
     basePrice: 2418.5,
     prevClose: 2472.0,
@@ -573,7 +581,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'ADANIPORTS',
     name: 'Adani Ports & SEZ Ltd',
-    sector: 'NIFTY METAL',
+    sector: 'INFRA & METALS',
     capSize: 'Large Cap',
     basePrice: 1264.0,
     prevClose: 1244.5,
@@ -673,7 +681,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'ASIANPAINT',
     name: 'Asian Paints Ltd',
-    sector: 'NIFTY FMCG',
+    sector: 'FMCG & CONSUMER',
     capSize: 'Large Cap',
     basePrice: 2436.0,
     prevClose: 2488.5,
@@ -698,7 +706,7 @@ export const NSE_UNIVERSE: StockSeed[] = [
   {
     symbol: 'TITAN',
     name: 'Titan Company Ltd',
-    sector: 'NIFTY FMCG',
+    sector: 'FMCG & CONSUMER',
     capSize: 'Large Cap',
     basePrice: 3448.0,
     prevClose: 3412.5,
