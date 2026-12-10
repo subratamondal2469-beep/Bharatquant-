@@ -123,6 +123,8 @@ export interface TradeSetup {
 
 export interface LiveGroundedStockOverlay {
   symbol: string;
+  livePrice?: number | null;
+  dayChangePct?: number | null;
   liveSummary: string;
   livePriceNote?: string;
   sentiment: 'Bullish' | 'Neutral' | 'Bearish';
@@ -130,6 +132,9 @@ export interface LiveGroundedStockOverlay {
   keyDrivers: string[];
   sources: CitationSource[];
   updatedAt: number;
+  isLiveGrounded?: boolean;
+  isGrounded?: boolean;
+  cached?: boolean;
 }
 
 export interface ConfluenceAnalysis {
@@ -186,6 +191,8 @@ export interface FiiDiiSnapshot {
   sources: CitationSource[];
   updatedAt: number;
   isLiveGrounded: boolean;
+  isGrounded?: boolean;
+  cached?: boolean;
 }
 
 export interface MarketBriefSnapshot {
@@ -197,6 +204,8 @@ export interface MarketBriefSnapshot {
   sources: CitationSource[];
   updatedAt: number;
   isLiveGrounded: boolean;
+  isGrounded?: boolean;
+  cached?: boolean;
 }
 
 export interface UserProfile {
