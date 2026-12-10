@@ -13,11 +13,19 @@ import {
   Verdict,
 } from '../types';
 
-// ---------- INDIAN FORMATTING UTILITIES (en-IN) ----------
+// ---------- DEFENSIVE NUMBER & INDIAN FORMATTING UTILITIES (en-IN) ----------
+
+function safeFinite(value: number, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Object.is(value, -0) || Math.abs(value) < 1e-12 ? 0 : value;
+}
 
 export function formatINR(value: number, decimals = 2): string {
-  const isNeg = value < 0;
-  const abs = Math.abs(value);
+  const num = safeFinite(value, 0);
+  const rounded = Number(num.toFixed(decimals));
+  const clean = Object.is(rounded, -0) ? 0 : rounded;
+  const isNeg = clean < 0;
+  const abs = Math.abs(clean);
   const formatted = new Intl.NumberFormat('en-IN', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
@@ -26,8 +34,9 @@ export function formatINR(value: number, decimals = 2): string {
 }
 
 export function formatINRCompact(value: number): string {
-  const isNeg = value < 0;
-  const abs = Math.abs(value);
+  const num = safeFinite(value, 0);
+  const isNeg = num < 0;
+  const abs = Math.abs(num);
   let out = '';
   if (abs >= 1e7) {
     out = `₹${(abs / 1e7).toFixed(2)} Cr`;
@@ -42,8 +51,9 @@ export function formatINRCompact(value: number): string {
 }
 
 export function formatCr(crValue: number): string {
-  const isNeg = crValue < 0;
-  const abs = Math.abs(crValue);
+  const num = safeFinite(crValue, 0);
+  const isNeg = num < 0;
+  const abs = Math.abs(num);
   const formatted = new Intl.NumberFormat('en-IN', {
     maximumFractionDigits: abs >= 1000 ? 0 : 1,
   }).format(abs);
@@ -51,11 +61,14 @@ export function formatCr(crValue: number): string {
 }
 
 export function formatSignedPct(pct: number): string {
-  const sign = pct > 0 ? '+' : '';
-  return `${sign}${pct.toFixed(2)}%`;
+  const num = safeFinite(pct, 0);
+  const rounded = Number(num.toFixed(2));
+  const clean = Object.is(rounded, -0) ? 0 : rounded;
+  const sign = clean > 0 ? '+' : '';
+  return `${sign}${clean.toFixed(2)}%`;
 }
 
-// ---------- DETERMINISTIC SEEDED PRNG & OHLCV GENERATOR ----------
+// ---------- DETERMINISTIC SEEDED PRNG & AUTHENTIC NSE IST OHLCV GENERATOR ----------
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -68,13 +81,10 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-const TIMEFRAME_MS: Record<Timeframe, number> = {
-  '5m': 5 * 60 * 1000,
-  '15m': 15 * 60 * 1000,
-  '1H': 60 * 60 * 1000,
-  '1D': 24 * 60 * 60 * 1000,
-  '1W': 7 * 24 * 60 * 60 * 1000,
-};
+const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30 (fixed, no DST in India)
+const NSE_OPEN_MIN = 9 * 60 + 15; // 09:15 IST (555)
+const NSE_CLOSE_MIN = 15 * 60 + 30; // 15:30 IST (930)
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const TIMEFRAME_VOL_SCALE: Record<Timeframe, number> = {
   '5m': 0.22,
@@ -92,24 +102,103 @@ const TIMEFRAME_SEED_OFFSET: Record<Timeframe, number> = {
   '1W': 59,
 };
 
+function makeIstTimestamp(year: number, month: number, day: number, minutesFromMidnight: number): number {
+  const hrs = Math.floor(minutesFromMidnight / 60);
+  const mins = minutesFromMidnight % 60;
+  return Date.UTC(year, month, day, hrs, mins, 0, 0) - IST_OFFSET_MS;
+}
+
+function stepToPreviousWeekdayIst(istDate: Date): Date {
+  const d = new Date(istDate.getTime() - DAY_MS);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+    d.setTime(d.getTime() - DAY_MS);
+  }
+  return d;
+}
+
+function generateNseIstTimestamps(timeframe: Timeframe, count: number): number[] {
+  const safeCount = Math.max(1, count);
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+  const result: number[] = new Array(safeCount);
+
+  if (timeframe === '1D' || timeframe === '1W') {
+    const cursor = new Date(
+      Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate(), 15, 30, 0, 0)
+    );
+    // Snap weekend to Friday
+    while (cursor.getUTCDay() === 0 || cursor.getUTCDay() === 6) {
+      cursor.setTime(cursor.getTime() - DAY_MS);
+    }
+
+    for (let i = safeCount - 1; i >= 0; i--) {
+      result[i] = cursor.getTime() - IST_OFFSET_MS;
+      if (timeframe === '1W') {
+        cursor.setTime(cursor.getTime() - 7 * DAY_MS);
+      } else {
+        cursor.setTime(stepToPreviousWeekdayIst(cursor).getTime());
+      }
+    }
+    return result;
+  }
+
+  // Intraday NSE sessions: strictly 09:15–15:30 IST, Monday–Friday
+  const stepMin = timeframe === '5m' ? 5 : timeframe === '15m' ? 15 : 60;
+  const lastSessionMin =
+    NSE_OPEN_MIN + Math.floor((NSE_CLOSE_MIN - NSE_OPEN_MIN) / stepMin) * stepMin;
+
+  let dayCursor = new Date(
+    Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate(), 0, 0, 0, 0)
+  );
+  let mins = nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes();
+  const dow = dayCursor.getUTCDay();
+
+  if (dow === 0 || dow === 6) {
+    dayCursor = stepToPreviousWeekdayIst(dayCursor);
+    mins = lastSessionMin;
+  } else if (mins < NSE_OPEN_MIN) {
+    dayCursor = stepToPreviousWeekdayIst(dayCursor);
+    mins = lastSessionMin;
+  } else if (mins > lastSessionMin) {
+    mins = lastSessionMin;
+  } else {
+    mins = NSE_OPEN_MIN + Math.floor((mins - NSE_OPEN_MIN) / stepMin) * stepMin;
+  }
+
+  for (let i = safeCount - 1; i >= 0; i--) {
+    result[i] = makeIstTimestamp(
+      dayCursor.getUTCFullYear(),
+      dayCursor.getUTCMonth(),
+      dayCursor.getUTCDate(),
+      mins
+    );
+    mins -= stepMin;
+    if (mins < NSE_OPEN_MIN) {
+      dayCursor = stepToPreviousWeekdayIst(dayCursor);
+      mins = lastSessionMin;
+    }
+  }
+
+  return result;
+}
+
 export function generateOHLCVCandles(
   stock: StockSeed,
   timeframe: Timeframe = '1D',
   livePriceOverride?: number,
-  count = 130
+  count = 240
 ): Candle[] {
+  const candleCount = Math.max(240, count);
   const rand = mulberry32(stock.trend.seed * 997 + TIMEFRAME_SEED_OFFSET[timeframe]);
   const volScale = TIMEFRAME_VOL_SCALE[timeframe];
-  const stepMs = TIMEFRAME_MS[timeframe];
-  const targetClose = livePriceOverride ?? stock.basePrice;
+  const targetClose = Math.max(1, safeFinite(livePriceOverride ?? stock.basePrice, stock.basePrice));
+  const timestamps = generateNseIstTimestamps(timeframe, candleCount);
 
   // Build normalized price path forward, then anchor final close exactly to targetClose
   const rawCloses: number[] = [100];
-  for (let i = 1; i < count; i++) {
-    const isRecent = i >= count - 22;
+  for (let i = 1; i < candleCount; i++) {
+    const isRecent = i >= candleCount - 22;
     const bias = isRecent ? stock.trend.recentBias : stock.trend.drift;
     const shock = (rand() - 0.495) * 2 * stock.trend.volatility * volScale;
-    // Slight cyclical swing wave for natural chart texture
     const wave = Math.sin(i / 7.5 + stock.trend.seed) * stock.trend.volatility * 0.22 * volScale;
     const pctMove = bias * volScale + shock + wave;
     const next = Math.max(20, rawCloses[i - 1] * (1 + pctMove));
@@ -117,34 +206,42 @@ export function generateOHLCVCandles(
   }
 
   const scaleFactor = targetClose / rawCloses[rawCloses.length - 1];
-  const now = Date.now();
   const baseVol = Math.round((stock.fundamentals.marketCapCr / 1000) * 18000 + 450000);
   const candles: Candle[] = [];
 
-  for (let i = 0; i < count; i++) {
-    const ts = now - (count - 1 - i) * stepMs;
+  for (let i = 0; i < candleCount; i++) {
+    const ts = timestamps[i];
     const close = Number((rawCloses[i] * scaleFactor).toFixed(2));
     const prev = i === 0 ? close * (1 - stock.trend.drift * volScale) : candles[i - 1].close;
     const gap = (rand() - 0.5) * stock.trend.volatility * 0.35 * volScale;
-    const open = i === count - 1 && timeframe === '1D'
-      ? Number((stock.prevClose * (1 + (rand() - 0.5) * 0.004)).toFixed(2))
-      : Number((prev * (1 + gap)).toFixed(2));
+    const open =
+      i === candleCount - 1 && timeframe === '1D'
+        ? Number((stock.prevClose * (1 + (rand() - 0.5) * 0.004)).toFixed(2))
+        : Number((prev * (1 + gap)).toFixed(2));
 
     const bodyHigh = Math.max(open, close);
     const bodyLow = Math.min(open, close);
-    const wickRange = Math.max(close * 0.003, Math.abs(close - open) * (0.4 + rand() * 0.9) + close * stock.trend.volatility * 0.38 * volScale);
+    const wickRange = Math.max(
+      close * 0.003,
+      Math.abs(close - open) * (0.4 + rand() * 0.9) + close * stock.trend.volatility * 0.38 * volScale
+    );
     const high = Number((bodyHigh + wickRange * (0.35 + rand() * 0.65)).toFixed(2));
     const low = Number(Math.max(1, bodyLow - wickRange * (0.35 + rand() * 0.65)).toFixed(2));
 
-    // Apply volume surge strictly on the final 2 candles so volume ratio matches authentically
-    const surgeFactor = i >= count - 2 ? stock.trend.volumeSurge * (0.94 + rand() * 0.14) : 0.72 + rand() * 0.58;
+    const surgeFactor =
+      i >= candleCount - 2 ? stock.trend.volumeSurge * (0.94 + rand() * 0.14) : 0.72 + rand() * 0.58;
     const volume = Math.max(50000, Math.round(baseVol * surgeFactor * (timeframe === '1D' ? 1 : volScale)));
 
     const d = new Date(ts);
     const label =
       timeframe === '1D' || timeframe === '1W'
-        ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })
-        : d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
+        ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' })
+        : d.toLocaleTimeString('en-IN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+            timeZone: 'Asia/Kolkata',
+          });
 
     candles.push({
       time: label,
@@ -164,13 +261,15 @@ export function generateOHLCVCandles(
 
 export function computeEMA(values: number[], period: number): (number | null)[] {
   const result: (number | null)[] = new Array(values.length).fill(null);
+  if (values.length === 0 || period <= 0) return result;
+
   if (values.length < period) {
-    // Fallback progressive EMA if shorter than period (e.g., EMA 200 on 130 candles)
-    const k = 2 / (Math.min(period, Math.max(10, values.length)) + 1);
-    let ema = values[0] ?? 0;
+    const effPeriod = Math.min(period, Math.max(2, values.length));
+    const k = 2 / (effPeriod + 1);
+    let ema = values[0];
     for (let i = 0; i < values.length; i++) {
       ema = i === 0 ? values[i] : values[i] * k + ema * (1 - k);
-      result[i] = i >= 15 ? Number(ema.toFixed(2)) : null;
+      result[i] = i >= Math.min(15, values.length - 1) ? Number(ema.toFixed(2)) : null;
     }
     return result;
   }
@@ -190,7 +289,7 @@ export function computeEMA(values: number[], period: number): (number | null)[] 
 
 export function computeRSI(closes: number[], period = 14): (number | null)[] {
   const result: (number | null)[] = new Array(closes.length).fill(null);
-  if (closes.length <= period) return result;
+  if (closes.length <= period || period <= 0) return result;
 
   let avgGain = 0;
   let avgLoss = 0;
@@ -202,7 +301,11 @@ export function computeRSI(closes: number[], period = 14): (number | null)[] {
   avgGain /= period;
   avgLoss /= period;
 
-  const calcRsi = (g: number, l: number) => (l === 0 ? 100 : 100 - 100 / (1 + g / l));
+  const calcRsi = (g: number, l: number) => {
+    if (g === 0 && l === 0) return 50;
+    if (l === 0) return 100;
+    return 100 - 100 / (1 + g / l);
+  };
   result[period] = Number(calcRsi(avgGain, avgLoss).toFixed(2));
 
   for (let i = period + 1; i < closes.length; i++) {
@@ -258,7 +361,7 @@ export function computeATR(candles: Candle[], period = 14): (number | null)[] {
     return Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
   });
   const atr: (number | null)[] = new Array(candles.length).fill(null);
-  if (candles.length <= period) return atr;
+  if (candles.length <= period || period <= 0) return atr;
   let sum = 0;
   for (let i = 0; i < period; i++) sum += trs[i];
   let curr = sum / period;
@@ -278,6 +381,10 @@ export function computeSupertrend(
   const atr = computeATR(candles, period);
   const supertrend: (number | null)[] = new Array(candles.length).fill(null);
   const direction: ('UP' | 'DOWN' | null)[] = new Array(candles.length).fill(null);
+
+  if (candles.length < period) {
+    return { supertrend, direction };
+  }
 
   let finalUpper = 0;
   let finalLower = 0;
@@ -313,10 +420,49 @@ export function computeSupertrend(
 }
 
 export function computeAllIndicators(candles: Candle[]): TechnicalIndicators {
+  if (!candles || candles.length < 2) {
+    const fallbackClose = candles?.[0]?.close ?? 100;
+    const fallbackHigh = candles?.[0]?.high ?? fallbackClose;
+    const fallbackLow = candles?.[0]?.low ?? fallbackClose;
+    const fallbackVol = candles?.[0]?.volume ?? 0;
+    const emptyNum: (number | null)[] = candles ? candles.map(() => null) : [];
+    const emptyDir: ('UP' | 'DOWN' | null)[] = candles ? candles.map(() => null) : [];
+    const pivot = Number(((fallbackHigh + fallbackLow + fallbackClose) / 3).toFixed(2));
+
+    return {
+      ema20: emptyNum,
+      ema50: emptyNum,
+      ema200: emptyNum,
+      rsi14: emptyNum,
+      macdLine: emptyNum,
+      signalLine: emptyNum,
+      macdHist: emptyNum,
+      supertrend: emptyNum,
+      supertrendDir: emptyDir,
+      latestEma20: fallbackClose,
+      latestEma50: fallbackClose,
+      latestEma200: fallbackClose,
+      latestRsi: 50,
+      latestMacd: 0,
+      latestMacdSignal: 0,
+      latestMacdHist: 0,
+      latestSupertrend: Number((fallbackClose * 0.96).toFixed(2)),
+      latestSupertrendDir: 'UP',
+      avgVolume20: fallbackVol,
+      latestVolumeRatio: 1,
+      pivot,
+      support1: Number((fallbackClose * 0.98).toFixed(2)),
+      support2: Number((fallbackClose * 0.96).toFixed(2)),
+      resistance1: Number((fallbackClose * 1.02).toFixed(2)),
+      resistance2: Number((fallbackClose * 1.04).toFixed(2)),
+      atr14: Number((fallbackClose * 0.015).toFixed(2)),
+    };
+  }
+
   const closes = candles.map((c) => c.close);
   const ema20 = computeEMA(closes, 20);
   const ema50 = computeEMA(closes, 50);
-  const ema200 = computeEMA(closes, 100); // Long-term trend baseline scaled cleanly to 130-candle window
+  const ema200 = computeEMA(closes, 200);
   const rsi14 = computeRSI(closes, 14);
   const { macdLine, signalLine, macdHist } = computeMACD(closes);
   const { supertrend, direction: supertrendDir } = computeSupertrend(candles, 10, 3);
@@ -325,17 +471,16 @@ export function computeAllIndicators(candles: Candle[]): TechnicalIndicators {
   const lastIdx = candles.length - 1;
   const lastCandle = candles[lastIdx];
 
-  // Volume ratio vs prior 20 candles
   const volSlice = candles.slice(Math.max(0, lastIdx - 20), lastIdx);
   const avgVolume20 =
     volSlice.length > 0 ? volSlice.reduce((s, c) => s + c.volume, 0) / volSlice.length : lastCandle.volume;
   const latestVolumeRatio = Number((lastCandle.volume / Math.max(1, avgVolume20)).toFixed(2));
 
-  // Classic Pivot Support / Resistance from recent 15-bar swing window
   const recentWindow = candles.slice(Math.max(0, lastIdx - 15), lastIdx);
-  const swingHigh = Math.max(...recentWindow.map((c) => c.high));
-  const swingLow = Math.min(...recentWindow.map((c) => c.low));
-  const refClose = recentWindow[recentWindow.length - 1]?.close ?? lastCandle.close;
+  const safeWindow = recentWindow.length > 0 ? recentWindow : [lastCandle];
+  const swingHigh = Math.max(...safeWindow.map((c) => c.high));
+  const swingLow = Math.min(...safeWindow.map((c) => c.low));
+  const refClose = safeWindow[safeWindow.length - 1].close;
   const pivot = Number(((swingHigh + swingLow + refClose) / 3).toFixed(2));
   const resistance1 = Number((2 * pivot - swingLow).toFixed(2));
   const support1 = Number((2 * pivot - swingHigh).toFixed(2));
@@ -359,7 +504,7 @@ export function computeAllIndicators(candles: Candle[]): TechnicalIndicators {
     latestMacd: macdLine[lastIdx] ?? 0,
     latestMacdSignal: signalLine[lastIdx] ?? 0,
     latestMacdHist: macdHist[lastIdx] ?? 0,
-    latestSupertrend: supertrend[lastIdx] ?? lastCandle.close * 0.96,
+    latestSupertrend: supertrend[lastIdx] ?? Number((lastCandle.close * 0.96).toFixed(2)),
     latestSupertrendDir: supertrendDir[lastIdx] ?? 'UP',
     avgVolume20,
     latestVolumeRatio,
@@ -386,8 +531,9 @@ export function buildTradeSetup(
   profile: UserProfile,
   styleOverride?: TradingStyle
 ): TradeSetup {
+  const safePrice = Math.max(0.05, safeFinite(price, 100));
   const style = styleOverride ?? profile.style;
-  const atr = Math.max(price * 0.008, indicators.atr14);
+  const atr = Math.max(safePrice * 0.008, safeFinite(indicators.atr14, safePrice * 0.015));
 
   const styleMult: Record<TradingStyle, { slAtr: number; t1Atr: number; t2Atr: number }> = {
     Intraday: { slAtr: 0.9, t1Atr: 1.6, t2Atr: 2.5 },
@@ -397,31 +543,38 @@ export function buildTradeSetup(
   };
 
   const m = styleMult[style];
-  const entryLow = Number((price * 0.994).toFixed(2));
-  const entryHigh = Number((price * 1.005).toFixed(2));
+  const entryLow = Number((safePrice * 0.994).toFixed(2));
+  const entryHigh = Number((safePrice * 1.005).toFixed(2));
 
-  // Anchor SL intelligently near Supertrend or Support1 if reasonable, else ATR-based
-  const atrSl = price - atr * m.slAtr;
+  // Only anchor SL to Supertrend for Intraday and Swing; keep wider ATR SL intact for Positional & Long-Term
+  const atrSl = safePrice - atr * m.slAtr;
+  const allowSupertrendAnchor = style === 'Intraday' || style === 'Swing';
   const structuralSl =
-    indicators.latestSupertrendDir === 'UP' && indicators.latestSupertrend < price * 0.985 && indicators.latestSupertrend > price * 0.88
+    allowSupertrendAnchor &&
+    indicators.latestSupertrendDir === 'UP' &&
+    indicators.latestSupertrend < safePrice * 0.985 &&
+    indicators.latestSupertrend > safePrice * 0.88
       ? Math.max(atrSl, indicators.latestSupertrend * 0.995)
       : atrSl;
 
-  const stopLoss = Number(Math.max(1, Math.min(price * 0.988, structuralSl)).toFixed(2));
-  const riskPerShare = Math.max(0.5, price - stopLoss);
-  const stopLossPct = Number(((riskPerShare / price) * 100).toFixed(2));
+  const stopLoss = Number(Math.max(1, Math.min(safePrice * 0.988, structuralSl)).toFixed(2));
+  const riskPerShare = Math.max(0.5, safePrice - stopLoss);
+  const stopLossPct = Number(((riskPerShare / safePrice) * 100).toFixed(2));
 
-  const target1 = Number(Math.max(price + riskPerShare * 1.8, price + atr * m.t1Atr).toFixed(2));
-  const target2 = Number(Math.max(price + riskPerShare * 3.0, price + atr * m.t2Atr).toFixed(2));
-  const target1Pct = Number((((target1 - price) / price) * 100).toFixed(2));
-  const target2Pct = Number((((target2 - price) / price) * 100).toFixed(2));
-  const riskReward = Number(((target1 - price) / riskPerShare).toFixed(2));
+  const target1 = Number(Math.max(safePrice + riskPerShare * 1.8, safePrice + atr * m.t1Atr).toFixed(2));
+  const target2 = Number(Math.max(safePrice + riskPerShare * 3.0, safePrice + atr * m.t2Atr).toFixed(2));
+  const target1Pct = Number((((target1 - safePrice) / safePrice) * 100).toFixed(2));
+  const target2Pct = Number((((target2 - safePrice) / safePrice) * 100).toFixed(2));
+  const riskReward = Number(((target1 - safePrice) / riskPerShare).toFixed(2));
 
-  const maxRiskRupees = Math.round((profile.capital * profile.riskPct) / 100);
+  const maxRiskRupees = Math.round((Math.max(0, profile.capital) * profile.riskPct) / 100);
   const qtyByRisk = Math.floor(maxRiskRupees / riskPerShare);
-  const qtyByCapital = Math.floor(profile.capital / price);
-  const suggestedQty = Math.max(1, Math.min(qtyByRisk, qtyByCapital));
-  const totalCapitalRequired = Number((suggestedQty * price).toFixed(2));
+  const qtyByCapital = Math.floor(Math.max(0, profile.capital) / safePrice);
+  const rawQty = Math.max(0, Math.min(qtyByRisk, qtyByCapital));
+
+  const isAvoid = verdict === 'AVOID / SELL' || score < 50;
+  const suggestedQty = isAvoid ? 0 : rawQty;
+  const totalCapitalRequired = isAvoid ? 0 : Number((suggestedQty * safePrice).toFixed(2));
 
   const action: 'BUY' | 'WAIT' | 'AVOID' =
     verdict === 'STRONG BUY' || verdict === 'ACCUMULATE' ? 'BUY' : verdict === 'WAIT / NEUTRAL' ? 'WAIT' : 'AVOID';
@@ -438,8 +591,8 @@ export function buildTradeSetup(
     target2,
     target2Pct,
     riskReward,
-    suggestedQty: score < 45 ? 0 : suggestedQty,
-    totalCapitalRequired: score < 45 ? 0 : totalCapitalRequired,
+    suggestedQty,
+    totalCapitalRequired,
     maxRiskRupees,
   };
 }
@@ -453,14 +606,15 @@ export function computeConfluenceAnalysis(
   liveOverlay?: LiveGroundedStockOverlay
 ): ConfluenceAnalysis {
   const f = stock.fundamentals;
+  const safePrice = safeFinite(price, stock.basePrice);
+  const safeChangePct = safeFinite(changePct, 0);
 
   // --- 1. TECHNICAL PILLAR (45%) ---
   let tech = 50;
   const technicalItems: PillarItem[] = [];
 
-  // EMA alignment
-  const emaBullish = price > indicators.latestEma20 && indicators.latestEma20 > indicators.latestEma50;
-  const emaBearish = price < indicators.latestEma20 && indicators.latestEma20 < indicators.latestEma50;
+  const emaBullish = safePrice > indicators.latestEma20 && indicators.latestEma20 > indicators.latestEma50;
+  const emaBearish = safePrice < indicators.latestEma20 && indicators.latestEma20 < indicators.latestEma50;
   if (emaBullish) {
     tech += 16;
     technicalItems.push({
@@ -486,7 +640,6 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // Supertrend (10,3)
   if (indicators.latestSupertrendDir === 'UP') {
     tech += 12;
     technicalItems.push({
@@ -505,8 +658,7 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // RSI (14)
-  const rsi = indicators.latestRsi;
+  const rsi = safeFinite(indicators.latestRsi, 50);
   if (rsi >= 50 && rsi <= 68) {
     tech += 11;
     technicalItems.push({
@@ -516,7 +668,7 @@ export function computeConfluenceAnalysis(
       note: 'Healthy bullish momentum without extreme exhaustion',
     });
   } else if (rsi < 35) {
-    tech += 4; // Oversold rebound watch
+    tech += 4;
     technicalItems.push({
       label: 'RSI (14)',
       value: `${rsi.toFixed(1)} · Oversold`,
@@ -548,7 +700,6 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // MACD Histogram
   if (indicators.latestMacdHist > 0) {
     tech += 9;
     technicalItems.push({
@@ -567,9 +718,8 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // Volume Surge Ratio
-  const vr = indicators.latestVolumeRatio;
-  if (vr >= 1.75 && changePct >= 0) {
+  const vr = safeFinite(indicators.latestVolumeRatio, 1);
+  if (vr >= 1.75 && safeChangePct >= 0) {
     tech += 12;
     technicalItems.push({
       label: 'Volume Surge',
@@ -577,7 +727,7 @@ export function computeConfluenceAnalysis(
       signal: 'bullish',
       note: 'Heavy institutional volume confirming price rise',
     });
-  } else if (vr >= 1.6 && changePct < 0) {
+  } else if (vr >= 1.6 && safeChangePct < 0) {
     tech -= 10;
     technicalItems.push({
       label: 'Volume Surge',
@@ -601,7 +751,6 @@ export function computeConfluenceAnalysis(
   let fund = 52;
   const fundamentalItems: PillarItem[] = [];
 
-  // P/E vs Sector P/E
   if (f.pe <= f.sectorPe * 1.05) {
     fund += 12;
     fundamentalItems.push({
@@ -628,7 +777,6 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // ROE %
   if (f.roe >= 18) {
     fund += 13;
     fundamentalItems.push({
@@ -655,12 +803,14 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // Profit Growth YoY
+  const profitGrowthStr = formatSignedPct(f.profitGrowthYoY);
+  const revGrowthStr = formatSignedPct(f.revenueGrowthYoY);
+
   if (f.profitGrowthYoY >= 15) {
     fund += 12;
     fundamentalItems.push({
       label: 'YoY Profit / Rev Growth',
-      value: `+${f.profitGrowthYoY.toFixed(1)}% / +${f.revenueGrowthYoY.toFixed(1)}%`,
+      value: `${profitGrowthStr} / ${revGrowthStr}`,
       signal: 'bullish',
       note: 'Strong earnings expansion powering re-rating',
     });
@@ -668,7 +818,7 @@ export function computeConfluenceAnalysis(
     fund -= 14;
     fundamentalItems.push({
       label: 'YoY Profit / Rev Growth',
-      value: `${f.profitGrowthYoY.toFixed(1)}% / ${f.revenueGrowthYoY.toFixed(1)}%`,
+      value: `${profitGrowthStr} / ${revGrowthStr}`,
       signal: 'bearish',
       note: 'Earnings contraction weighing on institutional appetite',
     });
@@ -676,40 +826,48 @@ export function computeConfluenceAnalysis(
     fund += 4;
     fundamentalItems.push({
       label: 'YoY Profit / Rev Growth',
-      value: `+${f.profitGrowthYoY.toFixed(1)}% / +${f.revenueGrowthYoY.toFixed(1)}%`,
+      value: `${profitGrowthStr} / ${revGrowthStr}`,
       signal: 'neutral',
       note: 'Moderate single-to-low-double digit earnings pace',
     });
   }
 
-  // Promoter Holding & Pledge
+  // Promoter Holding & Pledge (never hardcode "0% Pledge" when promoterPledge > 0)
+  const hasPledge = f.promoterPledge > 0;
+  const pledgeLabel = hasPledge ? `${f.promoterPledge.toFixed(1)}% Pledge` : '0% Pledge';
   if (f.promoterPledge > 3) {
     fund -= 11;
     fundamentalItems.push({
       label: 'Promoter Holding / Pledge',
       value: `${f.promoterHolding.toFixed(1)}% · ${f.promoterPledge.toFixed(1)}% Pledged`,
       signal: 'bearish',
-      note: 'Promoter share pledge warrants extra caution',
+      note: 'Elevated promoter share pledge warrants extra caution',
     });
   } else if (f.promoterHolding >= 50) {
-    fund += 11;
+    fund += hasPledge ? 7 : 11;
     fundamentalItems.push({
       label: 'Promoter Holding / Pledge',
-      value: `${f.promoterHolding.toFixed(1)}% · 0% Pledge`,
-      signal: 'bullish',
-      note: 'Strong promoter skin-in-the-game with clean shares',
+      value: `${f.promoterHolding.toFixed(1)}% · ${pledgeLabel}`,
+      signal: hasPledge ? 'neutral' : 'bullish',
+      note: hasPledge
+        ? 'High promoter ownership with minor share pledge to monitor'
+        : 'Strong promoter skin-in-the-game with clean unpledged shares',
     });
   } else {
-    fund += 4;
+    fund += hasPledge ? 1 : 4;
     fundamentalItems.push({
       label: 'Promoter Holding / Pledge',
-      value: f.promoterHolding === 0 ? 'Professionally Managed · 0% Pledge' : `${f.promoterHolding.toFixed(1)}% · 0% Pledge`,
+      value:
+        f.promoterHolding === 0
+          ? `Professionally Managed · ${pledgeLabel}`
+          : `${f.promoterHolding.toFixed(1)}% · ${pledgeLabel}`,
       signal: 'neutral',
-      note: 'Institutionally governed with zero pledge overhang',
+      note: hasPledge
+        ? 'Monitor minor promoter pledge alongside institutional holding'
+        : 'Institutionally governed with zero pledge overhang',
     });
   }
 
-  // Debt-to-Equity (exempt banks/NBFC leverage norms slightly)
   const isBankSector = stock.sector === 'NIFTY BANK';
   if (!isBankSector && f.debtToEquity <= 0.3) {
     fund += 8;
@@ -739,7 +897,7 @@ export function computeConfluenceAnalysis(
   const fundamentalScore = Math.round(clamp(fund, 24, 96));
 
   // --- 3. SENTIMENT & FLOW PILLAR (20%) ---
-  const dynamicBuyerPct = Math.round(clamp(stock.trend.buyerRatio + changePct * 2.2, 26, 84));
+  const dynamicBuyerPct = Math.round(clamp(stock.trend.buyerRatio + safeChangePct * 2.2, 26, 84));
   let sent = 50;
   const sentimentItems: PillarItem[] = [];
 
@@ -768,7 +926,6 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // Delivery %
   if (f.deliveryPct >= 56) {
     sent += 14;
     sentimentItems.push({
@@ -795,16 +952,23 @@ export function computeConfluenceAnalysis(
     });
   }
 
-  // Institutional trend + Live Grounded News overlay
   if (stock.trend.institutionalBias === 'Accumulating') sent += 10;
   else if (stock.trend.institutionalBias === 'Distributing') sent -= 10;
 
   if (liveOverlay) {
-    sent += liveOverlay.sentimentDelta;
+    const safeDelta = Number.isFinite(liveOverlay.sentimentDelta)
+      ? clamp(liveOverlay.sentimentDelta, -15, 15)
+      : 0;
+    sent += safeDelta;
     sentimentItems.push({
       label: 'Live Grounded News Mood',
       value: `${liveOverlay.sentiment} (Live Search)`,
-      signal: liveOverlay.sentiment === 'Bullish' ? 'bullish' : liveOverlay.sentiment === 'Bearish' ? 'bearish' : 'neutral',
+      signal:
+        liveOverlay.sentiment === 'Bullish'
+          ? 'bullish'
+          : liveOverlay.sentiment === 'Bearish'
+          ? 'bearish'
+          : 'neutral',
       note: liveOverlay.liveSummary.slice(0, 110) + (liveOverlay.liveSummary.length > 110 ? '…' : ''),
     });
   } else {
@@ -832,13 +996,12 @@ export function computeConfluenceAnalysis(
   else if (score >= 50) verdict = 'WAIT / NEUTRAL';
   else verdict = 'AVOID / SELL';
 
-  // Best-suited trading style
   let bestStyle: TradingStyle = 'Swing';
-  if (indicators.latestVolumeRatio >= 1.95 && Math.abs(changePct) >= 1.8) bestStyle = 'Intraday';
+  if (indicators.latestVolumeRatio >= 1.95 && Math.abs(safeChangePct) >= 1.8) bestStyle = 'Intraday';
   else if (f.roe >= 22 && f.debtToEquity <= 0.3 && f.deliveryPct >= 58) bestStyle = 'Long-Term';
   else if (technicalScore >= 72 && fundamentalScore >= 65) bestStyle = 'Positional';
 
-  const setup = buildTradeSetup(price, indicators, score, verdict, profile);
+  const setup = buildTradeSetup(safePrice, indicators, score, verdict, profile);
 
   // --- TRANSPARENT BULLISH & RISK CHECKLISTS (ENGLISH & SIMPLE HINGLISH) ---
   const bullishReasonsEn: string[] = [];
@@ -847,57 +1010,98 @@ export function computeConfluenceAnalysis(
   const riskWarningsHi: string[] = [];
 
   if (emaBullish) {
-    bullishReasonsEn.push(`Price (${formatINR(price)}) holds cleanly above EMA 20 (${formatINR(indicators.latestEma20)}) and EMA 50 (${formatINR(indicators.latestEma50)}).`);
-    bullishReasonsHi.push(`Stock ka price (${formatINR(price)}) apne 20 aur 50 din ke average (EMA) ke upar strong uptrend mein hai.`);
+    bullishReasonsEn.push(
+      `Price (${formatINR(safePrice)}) holds cleanly above EMA 20 (${formatINR(indicators.latestEma20)}) and EMA 50 (${formatINR(indicators.latestEma50)}).`
+    );
+    bullishReasonsHi.push(
+      `Stock ka price (${formatINR(safePrice)}) apne 20 aur 50 din ke average (EMA) ke upar strong uptrend mein hai.`
+    );
   }
   if (indicators.latestSupertrendDir === 'UP') {
-    bullishReasonsEn.push(`Supertrend (10,3) is bullish with dynamic trailing floor near ${formatINR(indicators.latestSupertrend)}.`);
-    bullishReasonsHi.push(`Supertrend indicator green (bullish) hai aur ${formatINR(indicators.latestSupertrend)} par mazboot support bana raha hai.`);
+    bullishReasonsEn.push(
+      `Supertrend (10,3) is bullish with dynamic trailing floor near ${formatINR(indicators.latestSupertrend)}.`
+    );
+    bullishReasonsHi.push(
+      `Supertrend indicator green (bullish) hai aur ${formatINR(indicators.latestSupertrend)} par mazboot support bana raha hai.`
+    );
   }
-  if (vr >= 1.6 && changePct >= 0) {
-    bullishReasonsEn.push(`Volume surge of ${vr.toFixed(2)}x 20-day average confirms institutional participation on upside.`);
-    bullishReasonsHi.push(`Aaj normal se ${vr.toFixed(2)}x zyada volume ke saath buying aa rahi hai — bade players active hain.`);
+  if (vr >= 1.6 && safeChangePct >= 0) {
+    bullishReasonsEn.push(
+      `Volume surge of ${vr.toFixed(2)}x 20-day average confirms institutional participation on upside.`
+    );
+    bullishReasonsHi.push(
+      `Aaj normal se ${vr.toFixed(2)}x zyada volume ke saath buying aa rahi hai — bade players active hain.`
+    );
   }
   if (f.deliveryPct >= 56) {
     bullishReasonsEn.push(`High NSE Delivery of ${f.deliveryPct.toFixed(1)}% shows positional Demat accumulation.`);
-    bullishReasonsHi.push(`${f.deliveryPct.toFixed(1)}% high Delivery % dikhata hai ki log sirf intraday nahi, hold karne ke liye khareed rahe hain.`);
+    bullishReasonsHi.push(
+      `${f.deliveryPct.toFixed(1)}% high Delivery % dikhata hai ki log sirf intraday nahi, hold karne ke liye khareed rahe hain.`
+    );
   }
   if (f.roe >= 18) {
-    bullishReasonsEn.push(`Strong Indian fundamentals: ROE ${f.roe.toFixed(1)}% with +${f.profitGrowthYoY.toFixed(1)}% YoY profit growth.`);
-    bullishReasonsHi.push(`Company ka business solid hai: ${f.roe.toFixed(1)}% ROE aur pichle saal ke mukable +${f.profitGrowthYoY.toFixed(1)}% profit growth.`);
+    bullishReasonsEn.push(
+      `Strong Indian fundamentals: ROE ${f.roe.toFixed(1)}% with ${profitGrowthStr} YoY profit growth.`
+    );
+    bullishReasonsHi.push(
+      `Company ka business solid hai: ${f.roe.toFixed(1)}% ROE aur pichle saal ke mukable ${profitGrowthStr} profit change.`
+    );
   }
   if (bullishReasonsEn.length < 3) {
-    bullishReasonsEn.push(`Pivot support zone near ${formatINR(indicators.support1)} provides a defined risk boundary for disciplined setups.`);
-    bullishReasonsHi.push(`${formatINR(indicators.support1)} ke aas-paas chart support hai, jisse Stop-Loss plan karna aasan hota hai.`);
+    bullishReasonsEn.push(
+      `Pivot support zone near ${formatINR(indicators.support1)} provides a defined risk boundary for disciplined setups.`
+    );
+    bullishReasonsHi.push(
+      `${formatINR(indicators.support1)} ke aas-paas chart support hai, jisse Stop-Loss plan karna aasan hota hai.`
+    );
   }
 
-  // Risks
-  if (price >= indicators.resistance1 * 0.985) {
-    riskWarningsEn.push(`Trading close to immediate Pivot Resistance (${formatINR(indicators.resistance1)}); avoid chasing vertical spikes.`);
-    riskWarningsHi.push(`Price resistance (${formatINR(indicators.resistance1)}) ke bahut kareeb hai — bhaagte hue stock ke peeche mat bhaago, dip ka wait karo.`);
+  if (safePrice >= indicators.resistance1 * 0.985) {
+    riskWarningsEn.push(
+      `Trading close to immediate Pivot Resistance (${formatINR(indicators.resistance1)}); avoid chasing vertical spikes.`
+    );
+    riskWarningsHi.push(
+      `Price resistance (${formatINR(indicators.resistance1)}) ke bahut kareeb hai — bhaagte hue stock ke peeche mat bhaago, dip ka wait karo.`
+    );
   }
   if (f.pe > f.sectorPe * 1.35) {
-    riskWarningsEn.push(`Valuation P/E (${f.pe.toFixed(1)}x) sits at a premium to sector average (${f.sectorPe.toFixed(1)}x), amplifying earnings-miss risk.`);
-    riskWarningsHi.push(`P/E ratio (${f.pe.toFixed(1)}x) sector ke average (${f.sectorPe.toFixed(1)}x) se mehenga hai, toh result kharab aane par tez girawat ho sakti hai.`);
+    riskWarningsEn.push(
+      `Valuation P/E (${f.pe.toFixed(1)}x) sits at a premium to sector average (${f.sectorPe.toFixed(1)}x), amplifying earnings-miss risk.`
+    );
+    riskWarningsHi.push(
+      `P/E ratio (${f.pe.toFixed(1)}x) sector ke average (${f.sectorPe.toFixed(1)}x) se mehenga hai, toh result kharab aane par tez girawat ho sakti hai.`
+    );
   }
   if (rsi < 35) {
-    riskWarningsEn.push(`RSI (${rsi.toFixed(1)}) is deeply oversold — catching falling knives before Supertrend flips carries drawdown risk.`);
-    riskWarningsHi.push(`RSI (${rsi.toFixed(1)}) bahut gir chuka hai (oversold) — bina reversal confirmation ke jaldi entry mat lo.`);
+    riskWarningsEn.push(
+      `RSI (${rsi.toFixed(1)}) is deeply oversold — catching falling knives before Supertrend flips carries drawdown risk.`
+    );
+    riskWarningsHi.push(
+      `RSI (${rsi.toFixed(1)}) bahut gir chuka hai (oversold) — bina reversal confirmation ke jaldi entry mat lo.`
+    );
   } else if (rsi > 70) {
     riskWarningsEn.push(`RSI (${rsi.toFixed(1)}) is elevated; short-term profit booking can trigger a 2–4% pullback.`);
     riskWarningsHi.push(`RSI (${rsi.toFixed(1)}) kaafi upar hai — short-term profit booking se 2–4% ki girawat aa sakti hai.`);
   }
   if (f.promoterPledge > 2) {
-    riskWarningsEn.push(`Promoter pledge of ${f.promoterPledge.toFixed(1)}% adds governance risk during broad market selloffs.`);
-    riskWarningsHi.push(`Promoters ne ${f.promoterPledge.toFixed(1)}% shares pledge (girvi) rakhe hain — market girne par pressure badh sakta hai.`);
+    riskWarningsEn.push(
+      `Promoter pledge of ${f.promoterPledge.toFixed(1)}% adds governance risk during broad market selloffs.`
+    );
+    riskWarningsHi.push(
+      `Promoters ne ${f.promoterPledge.toFixed(1)}% shares pledge (girvi) rakhe hain — market girne par pressure badh sakta hai.`
+    );
   }
   if (!isBankSector && f.debtToEquity > 1.0) {
     riskWarningsEn.push(`Elevated Debt-to-Equity (${f.debtToEquity.toFixed(2)}x) makes margins sensitive to borrowing costs.`);
     riskWarningsHi.push(`Company par karz (Debt-to-Equity ${f.debtToEquity.toFixed(2)}x) thoda zyada hai.`);
   }
   if (riskWarningsEn.length < 2) {
-    riskWarningsEn.push(`Never risk more than ${profile.riskPct}% of capital (${formatINR(setup.maxRiskRupees, 0)}) on a single trade; honor Stop-Loss strictly.`);
-    riskWarningsHi.push(`Ek trade mein apne capital ka ${profile.riskPct}% (${formatINR(setup.maxRiskRupees, 0)}) se zyada risk kabhi mat lo aur Stop-Loss hamesha lagao.`);
+    riskWarningsEn.push(
+      `Never risk more than ${profile.riskPct}% of capital (${formatINR(setup.maxRiskRupees, 0)}) on a single trade; honor Stop-Loss strictly.`
+    );
+    riskWarningsHi.push(
+      `Ek trade mein apne capital ka ${profile.riskPct}% (${formatINR(setup.maxRiskRupees, 0)}) se zyada risk kabhi mat lo aur Stop-Loss hamesha lagao.`
+    );
   }
 
   return {
@@ -919,8 +1123,63 @@ export function computeConfluenceAnalysis(
   };
 }
 
-// ---------- INDIAN STATUTORY CHARGES & BREAKEVEN CALCULATOR ----------
-// Realistic NSE Equity Delivery & Intraday charges (Discount broker model e.g. Zerodha/Groww/Dhan)
+// ---------- 2026 INDIAN STATUTORY CHARGES & BREAKEVEN CALCULATOR ----------
+// NSE Equity Delivery & Intraday charges (Discount broker model + 2026 post-IPFT NSE rate & DP charges)
+
+function computeRoundTripCharges(
+  qty: number,
+  buyPrice: number,
+  sellPrice: number,
+  tradeType: 'Delivery' | 'Intraday'
+) {
+  const buyVal = qty * buyPrice;
+  const sellVal = qty * sellPrice;
+  const turnover = buyVal + sellVal;
+
+  // Brokerage: ₹0 for Equity Delivery (CNC); min(₹20, 0.03%) per side for Intraday (MIS)
+  const brokerage =
+    tradeType === 'Delivery'
+      ? 0
+      : Math.min(20, buyVal * 0.0003) + Math.min(20, sellVal * 0.0003);
+
+  // STT rounded to nearest whole rupee per SEBI/Income Tax rules
+  const stt =
+    tradeType === 'Delivery'
+      ? Math.round(buyVal * 0.001) + Math.round(sellVal * 0.001)
+      : Math.round(sellVal * 0.00025);
+
+  // 2026 NSE Equity Cash Exchange Transaction Charge: 0.00307% (post-IPFT merger)
+  const exchangeTxnCharge = turnover * 0.0000307;
+
+  // SEBI Turnover Fees: ₹10 per crore (0.0001%)
+  const sebiCharges = turnover * 0.000001;
+
+  // Stamp Duty (Buy side only, rounded to nearest rupee): 0.015% Delivery, 0.003% Intraday
+  const stampDuty =
+    tradeType === 'Delivery' ? Math.round(buyVal * 0.00015) : Math.round(buyVal * 0.00003);
+
+  // 18% GST on (Brokerage + SEBI Charges + Exchange Txn Charge)
+  const gst = (brokerage + sebiCharges + exchangeTxnCharge) * 0.18;
+
+  // CDSL/NSDL Sell-side DP Charge on Equity Delivery (~₹15.34 incl. 18% GST)
+  const dpCharges = tradeType === 'Delivery' && sellVal > 0 ? 15.34 : 0;
+
+  const totalCharges = brokerage + stt + exchangeTxnCharge + sebiCharges + stampDuty + gst + dpCharges;
+
+  return {
+    buyVal,
+    sellVal,
+    turnover,
+    brokerage,
+    stt,
+    exchangeTxnCharge,
+    sebiCharges,
+    stampDuty,
+    gst,
+    dpCharges,
+    totalCharges,
+  };
+}
 
 export function calculateIndianTradeCharges(params: {
   qty: number;
@@ -929,13 +1188,12 @@ export function calculateIndianTradeCharges(params: {
   tradeType: 'Delivery' | 'Intraday';
   stopLossPrice?: number;
 }): IndianChargesBreakdown {
-  const { qty, buyPrice, sellPrice, tradeType, stopLossPrice } = params;
-  const safeQty = Math.max(0, qty);
-  const buyVal = safeQty * buyPrice;
-  const sellVal = safeQty * sellPrice;
-  const turnover = buyVal + sellVal;
+  const safeQty = Math.max(0, Math.floor(safeFinite(params.qty, 0)));
+  const safeBuy = Math.max(0, safeFinite(params.buyPrice, 0));
+  const safeSell = Math.max(0, safeFinite(params.sellPrice, 0));
+  const { tradeType, stopLossPrice } = params;
 
-  if (safeQty === 0 || turnover === 0) {
+  if (safeQty === 0 || safeBuy === 0) {
     return {
       turnover: 0,
       brokerage: 0,
@@ -944,6 +1202,7 @@ export function calculateIndianTradeCharges(params: {
       sebiCharges: 0,
       stampDuty: 0,
       gst: 0,
+      dpCharges: 0,
       totalCharges: 0,
       breakevenPoints: 0,
       grossProfit: 0,
@@ -952,44 +1211,37 @@ export function calculateIndianTradeCharges(params: {
     };
   }
 
-  // Brokerage: ₹0 for Equity Delivery (standard Indian discount brokers) OR min(₹20, 0.03%) per executed order for Intraday
-  const brokerage =
-    tradeType === 'Delivery'
-      ? 0
-      : Math.min(20, buyVal * 0.0003) + Math.min(20, sellVal * 0.0003);
+  const targetCalc = computeRoundTripCharges(safeQty, safeBuy, safeSell, tradeType);
 
-  // STT: 0.1% on both buy & sell for Delivery; 0.025% on sell side only for Intraday
-  const stt = tradeType === 'Delivery' ? turnover * 0.001 : sellVal * 0.00025;
+  // True flat breakeven evaluated at sellPrice === buyPrice
+  const flatCalc = computeRoundTripCharges(safeQty, safeBuy, safeBuy, tradeType);
+  const breakevenPoints = flatCalc.totalCharges / safeQty;
 
-  // NSE Exchange Transaction Charge: 0.00297% on total turnover
-  const exchangeTxnCharge = turnover * 0.0000297;
+  const grossProfit = targetCalc.sellVal - targetCalc.buyVal;
+  const netProfitAfterTax = grossProfit - targetCalc.totalCharges;
 
-  // SEBI Turnover Fees: ₹10 per crore (0.0001%)
-  const sebiCharges = turnover * 0.000001;
-
-  // Stamp Duty (Buy side only): 0.015% Delivery, 0.003% Intraday
-  const stampDuty = tradeType === 'Delivery' ? buyVal * 0.00015 : buyVal * 0.00003;
-
-  // 18% GST on (Brokerage + SEBI Charges + Exchange Txn Charge)
-  const gst = (brokerage + sebiCharges + exchangeTxnCharge) * 0.18;
-
-  const totalCharges = brokerage + stt + exchangeTxnCharge + sebiCharges + stampDuty + gst;
-  const breakevenPoints = totalCharges / safeQty;
-  const grossProfit = sellVal - buyVal;
-  const netProfitAfterTax = grossProfit - totalCharges;
-
-  const slVal = stopLossPrice ? Math.max(0, buyPrice - stopLossPrice) * safeQty : 0;
-  const maxLossWithCharges = slVal + totalCharges;
+  // Actual stop-loss max loss evaluated with exit charges at sellPrice === stopLossPrice
+  let maxLossWithCharges = 0;
+  if (
+    typeof stopLossPrice === 'number' &&
+    Number.isFinite(stopLossPrice) &&
+    stopLossPrice > 0 &&
+    stopLossPrice < safeBuy
+  ) {
+    const slCalc = computeRoundTripCharges(safeQty, safeBuy, stopLossPrice, tradeType);
+    maxLossWithCharges = (safeBuy - stopLossPrice) * safeQty + slCalc.totalCharges;
+  }
 
   return {
-    turnover: Number(turnover.toFixed(2)),
-    brokerage: Number(brokerage.toFixed(2)),
-    stt: Number(stt.toFixed(2)),
-    exchangeTxnCharge: Number(exchangeTxnCharge.toFixed(2)),
-    sebiCharges: Number(sebiCharges.toFixed(2)),
-    stampDuty: Number(stampDuty.toFixed(2)),
-    gst: Number(gst.toFixed(2)),
-    totalCharges: Number(totalCharges.toFixed(2)),
+    turnover: Number(targetCalc.turnover.toFixed(2)),
+    brokerage: Number(targetCalc.brokerage.toFixed(2)),
+    stt: Number(targetCalc.stt.toFixed(2)),
+    exchangeTxnCharge: Number(targetCalc.exchangeTxnCharge.toFixed(2)),
+    sebiCharges: Number(targetCalc.sebiCharges.toFixed(2)),
+    stampDuty: Number(targetCalc.stampDuty.toFixed(2)),
+    gst: Number(targetCalc.gst.toFixed(2)),
+    dpCharges: Number(targetCalc.dpCharges.toFixed(2)),
+    totalCharges: Number(targetCalc.totalCharges.toFixed(2)),
     breakevenPoints: Number(breakevenPoints.toFixed(2)),
     grossProfit: Number(grossProfit.toFixed(2)),
     netProfitAfterTax: Number(netProfitAfterTax.toFixed(2)),

@@ -65,7 +65,7 @@ export const AnalyzeWorkspace: React.FC = () => {
     if (timeframe === '1D') {
       return { candles: stock.candles1D, indicators: stock.indicators };
     }
-    const tfCandles = generateOHLCVCandles(stock.seed, timeframe, stock.price, 130);
+    const tfCandles = generateOHLCVCandles(stock.seed, timeframe, stock.price, 240);
     const tfInd = computeAllIndicators(tfCandles);
     return { candles: tfCandles, indicators: tfInd };
   }, [stock, timeframe]);
@@ -490,9 +490,17 @@ export const AnalyzeWorkspace: React.FC = () => {
                 </strong>{' '}
                 (Total Cost: <strong className="font-mono-num">{formatINR(activeSetup.totalCapitalRequired, 0)}</strong>).
               </>
-            ) : (
+            ) : stock.analysis.verdict === 'AVOID / SELL' || stock.analysis.score < 50 ? (
               <span className="text-red-500 font-medium">
                 Confluence score is below threshold ({stock.analysis.score}/100). Capital preservation recommended — avoid fresh long entries until structure improves.
+              </span>
+            ) : (
+              <span className="text-amber-600 dark:text-amber-400 font-medium">
+                1 share ({formatINR(stock.price, 1)}) exceeds your current trading capital (
+                <strong className="font-mono-num">{formatINR(profile.capital, 0)}</strong>) or{' '}
+                {profile.riskPct}% per-trade risk budget (
+                <strong className="font-mono-num">{formatINR(activeSetup.maxRiskRupees, 0)}</strong>). Increase
+                capital or risk limit in your Trading Profile to size this setup safely.
               </span>
             )}
           </div>

@@ -502,11 +502,14 @@ export const PortfolioWorkspace: React.FC = () => {
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {[
                 { label: `Discount Brokerage (${calcType === 'Delivery' ? '₹0 CNC' : '₹20/order or 0.03%'})`, val: calcOut.charges.brokerage },
-                { label: `STT (${calcType === 'Delivery' ? '0.1% Buy & Sell' : '0.025% Sell Side'})`, val: calcOut.charges.stt },
-                { label: 'NSE Exchange Transaction Charge (0.00297%)', val: calcOut.charges.exchangeTxnCharge },
+                { label: `STT (${calcType === 'Delivery' ? '0.1% Buy & Sell, rounded ₹' : '0.025% Sell Side, rounded ₹'})`, val: calcOut.charges.stt },
+                { label: 'NSE Exchange Transaction Charge (0.00307%)', val: calcOut.charges.exchangeTxnCharge },
                 { label: 'SEBI Turnover Fee (₹10 / Cr)', val: calcOut.charges.sebiCharges },
-                { label: `Stamp Duty (${calcType === 'Delivery' ? '0.015% Buy' : '0.003% Buy'})`, val: calcOut.charges.stampDuty },
+                { label: `Stamp Duty (${calcType === 'Delivery' ? '0.015% Buy, rounded ₹' : '0.003% Buy, rounded ₹'})`, val: calcOut.charges.stampDuty },
                 { label: 'GST (18% on Brokerage + SEBI + NSE Fees)', val: calcOut.charges.gst },
+                ...(calcType === 'Delivery'
+                  ? [{ label: 'DP Charges (Sell-side CDSL/NSDL incl. GST)', val: calcOut.charges.dpCharges ?? 0 }]
+                  : []),
               ].map((row) => (
                 <div key={row.label} className="px-3.5 py-2.5 flex items-center justify-between">
                   <span className="text-slate-600 dark:text-slate-400">{row.label}</span>

@@ -277,6 +277,7 @@ export interface IndianChargesBreakdown {
   sebiCharges: number;
   stampDuty: number;
   gst: number;
+  dpCharges?: number;
   totalCharges: number;
   breakevenPoints: number;
   grossProfit: number;
